@@ -14,7 +14,7 @@ knitr::opts_chunk$set(message = FALSE, warning = TRUE, fig.width = 8, fig.height
 
 How often do NFL teams go for it on fourth down, and has that changed? This notebook models the 2016 to 2026 regular seasons with brms, using play-by-play data from [nflfastR](https://www.nflfastr.com/).
 
-It updates the analysis in the blog post [Bayesian Modeling of NFL Football Fourth Down Attempts with PyMC3](https://calogica.com/pymc3/python/2019/12/08/nfl-4thdown-attempts.html), which covered 2009 to 2019. The [PyMC notebook](01_nfl_fourth_down_attempts_pymc.ipynb) still uses that original data, so the two notebooks' results are not directly comparable.
+It updates the analysis in the blog post [Bayesian Modeling of NFL Football Fourth Down Attempts with PyMC3](https://calogica.com/pymc3/python/2019/12/08/nfl-4thdown-attempts.html), which covered 2009 to 2019. The [PyMC notebook](01_nfl_fourth_down_attempts_pymc.ipynb) still uses that original data. This notebook also counts field goals, which the original left out, so its rates are lower and can't be compared directly with the post or the PyMC notebook.
 
 ```{r packages}
 library(tidyverse)
@@ -35,19 +35,26 @@ SEASONS <- 2016:2026
 
 `load_pbp()` downloads the play-by-play data each time the notebook runs. While a season is in progress, results will change as games are added.
 
-Definitions follow the original post:
+Definitions, used in every section:
 
-- A **fourth down** is any fourth down play that was not a field goal attempt. This includes plays wiped out by a penalty.
-- An **attempt** is a run or a pass. Punts, kneel-downs and plays wiped out by a penalty are not attempts.
+- A **fourth down** is a fourth down play where the team ran, passed, punted or tried a field goal. Plays wiped out by a penalty and kneel-downs are left out, because they don't show a choice between those options.
+- An **attempt** is a run or a pass. Punts and field goals both count as deciding not to go for it.
+- A **conversion** is an attempt that gained a first down or scored a touchdown. Conversion % is the share of attempts that were converted.
+
+The original post left field goals out. That makes teams that kick a lot of them look more aggressive than they are, since those decisions not to go for it go missing.
 
 nflfastR uses current team names for every season, so relocated teams need no cleanup. We aggregate to one row per team and week, where `n` is the number of fourth downs and `y` the number of attempts.
 
 ```{r data}
-plays <- load_pbp(SEASONS) |>
+fourth_downs <- load_pbp(SEASONS) |>
   as_tibble() |>
-  filter(season_type == "REG", down == 4, play_type != "field_goal") |>
+  filter(season_type == "REG", down == 4,
+         play_type %in% c("pass", "run", "punt", "field_goal"))
+
+plays <- fourth_downs |>
   transmute(season, week, team = posteam, game_id, game_date = as.Date(game_date),
-            attempt = play_type %in% c("pass", "run"))
+            attempt = play_type %in% c("pass", "run"),
+            converted = attempt & fourth_down_converted %in% 1)
 
 df <- plays |>
   summarise(n = n(), y = sum(attempt), .by = c(season, week, team)) |>
@@ -56,31 +63,62 @@ df <- plays |>
 overall_rate <- sum(df$y) / sum(df$n)
 
 tibble(last_game = max(plays$game_date), team_weeks = nrow(df),
-       fourth_downs = sum(df$n), attempts = sum(df$y), rate = overall_rate)
+       fourth_downs = sum(df$n), attempts = sum(df$y), rate = overall_rate,
+       conversions = sum(plays$converted), conversion_rate = conversions / attempts)
 ```
 
 ```{r coverage}
 plays |>
   summarise(games = n_distinct(game_id), weeks = max(week), last_game = max(game_date),
-            fourth_downs = n(), attempts = sum(attempt), rate = mean(attempt), .by = season)
+            fourth_downs = n(), attempts = sum(attempt), rate = mean(attempt),
+            conversions = sum(converted), conversion_rate = conversions / attempts, .by = season)
 ```
 
-```{r observed}
+## Attempts and conversions
+
+Teams go for it much more often than they did in 2016, and more often late in the season. Conversions rose much less, from about 51% in 2016 to 2019 to about 54% since 2020, and show no clear trend within the season.
+
+```{r observed, fig.height=5.5}
 raw_rate <- function(group) {
   df |>
     summarise(observed = sum(y) / sum(n), .by = all_of(group)) |>
     arrange(.data[[group]])
 }
 
-map(c("season", "week"), \(g) raw_rate(g) |> transmute(group = g, x = .data[[g]], observed)) |>
+map(c("season", "week"), \(g) {
+  plays |>
+    summarise(`Attempt %` = mean(attempt), `Conversion % (of attempts)` = sum(converted) / sum(attempt),
+              .by = all_of(g)) |>
+    rename(x = all_of(g)) |>
+    mutate(group = paste("By", g))
+}) |>
   list_rbind() |>
-  ggplot(aes(x, observed)) +
-  geom_line() +
-  geom_point() +
-  facet_wrap(~group, scales = "free_x") +
+  pivot_longer(c(`Attempt %`, `Conversion % (of attempts)`), names_to = "metric", values_to = "rate") |>
+  ggplot(aes(x, rate, color = metric)) +
+  geom_line(show.legend = FALSE) +
+  geom_point(show.legend = FALSE) +
+  facet_grid(metric ~ group, scales = "free") +
   scale_x_continuous(breaks = scales::breaks_pretty()) +
   scale_y_continuous(labels = scales::percent) +
-  labs(title = "Observed fourth down attempt %", x = NULL, y = NULL)
+  scale_color_manual(values = c("steelblue", "firebrick")) +
+  labs(title = "Observed fourth down attempts and conversions", x = NULL, y = NULL)
+```
+
+Conversion rates rest on far fewer plays than attempt rates: a few hundred per week or season. Swings of a few points up or down are expected from chance alone.
+
+The heatmap shows attempt % for each team and season. Single cells are noisy too, with about 75 to 165 fourth downs each, so look for teams that stay dark or light for several seasons.
+
+```{r heatmap, fig.height=8.5}
+plays |>
+  summarise(rate = mean(attempt), .by = c(season, team)) |>
+  ggplot(aes(factor(season), fct_rev(team), fill = rate)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = scales::percent(rate, accuracy = 1), color = rate > 0.22), size = 3) +
+  scale_fill_distiller(palette = "GnBu", direction = 1, guide = "none") +
+  scale_color_manual(values = c("grey20", "white"), guide = "none") +
+  scale_x_discrete(position = "top") +
+  labs(title = "Fourth down attempt % by season and team", x = NULL, y = NULL) +
+  theme(panel.grid = element_blank())
 ```
 
 ## Models
@@ -239,7 +277,7 @@ trend_draws |>
             prob_positive = mean(points_per_week > 0))
 ```
 
-The line is the trend. The dots are the combined model's separate estimates for each week, which don't assume a straight line.
+The line is the trend. The dots are the combined model's separate estimates for each week, which don't assume a straight line. The band is wide mainly because seasons differ so much from each other; the slope itself is much more certain, as the table shows.
 
 ```{r trend-plot}
 week_est <- weeks |>
@@ -258,6 +296,162 @@ trend_draws |>
   labs(title = "Fourth down attempt % by week, average season",
        subtitle = "Trend with 94% interval; dots are the combined model's week estimates",
        x = "Week of season", y = NULL)
+```
+
+## Did teams change their decisions?
+
+Attempts could rise because coaches choose differently, or because teams face easier situations, such as more fourth and shorts. To tell these apart, we add three things about each play:
+
+- **Distance:** yards to go.
+- **Field position:** how far the offense is from the end zone.
+- **Score:** whether the team is trailing, with the fourth quarter and overtime separate.
+
+The plays are the same as in the models above, but grouped by season and situation instead of by team and week. Because the rows differ, this model can't be compared with the earlier ones using LOO.
+
+```{r situation-data}
+decisions <- fourth_downs |>
+  transmute(
+    season,
+    attempt = play_type %in% c("pass", "run"),
+    distance = cut(ydstogo, c(0, 1, 2, 4, 7, Inf), c("1", "2", "3-4", "5-7", "8+")),
+    field = cut(yardline_100, c(0, 10, 40, 60, Inf),
+                c("opponent 1-10", "opponent 11-40", "midfield", "own side")),
+    score = case_when(score_differential >= 0 ~ "tied or leading",
+                      qtr >= 4 ~ "trailing, Q4 or OT",
+                      TRUE ~ "trailing, Q1-Q3")
+  )
+
+situations <- decisions |>
+  summarise(n = n(), y = sum(attempt), .by = c(season, distance, field, score)) |>
+  mutate(situation = paste(distance, field, score, sep = " | "))
+
+tibble(n_decisions = sum(situations$n), n_attempts = sum(situations$y),
+       n_situations = n_distinct(situations$situation), model_rows = nrow(situations))
+```
+
+The model has an effect for each situation, one for each season, and one for each combination of season and distance. The last one lets the change over time differ between, say, fourth and 1 and fourth and 8.
+
+```{r situation-fit, results="hide"}
+situation_fit <- brm(
+  y | trials(n) ~ distance + field + score + (1 | situation) + (1 | season) + (1 | season:distance),
+  data = situations, family = beta_binomial(),
+  prior = c(prior(normal(-1.5, 1), class = Intercept),
+            prior(normal(0, 1.5), class = b),
+            prior(normal(0, 0.5), class = sd),
+            # These rows pool many plays, so allow much larger phi than above
+            prior(exponential(0.001), class = phi)),
+  chains = 4, iter = 3500, warmup = 1500, seed = SEED,
+  control = list(adapt_delta = 0.95), refresh = 0, silent = 2
+)
+```
+
+```{r situation-diagnostics}
+diagnostics(situation_fit)
+
+posterior_summary(situation_fit, variable = c("^sd_", "phi"), regex = TRUE, probs = c(0.03, 0.97)) |>
+  as_tibble(rownames = "parameter") |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+```
+
+### Same situations, different seasons
+
+For each season, we predict how often teams would go for it if every season had the same mix of situations: the average mix across all seasons. Any change that remains is a change in decisions.
+
+```{r standardize}
+# Every season paired with every situation
+grid <- situations |>
+  distinct(distance, field, score, situation) |>
+  crossing(season = SEASONS) |>
+  left_join(select(situations, season, situation, plays = n), by = c("season", "situation")) |>
+  mutate(plays = replace_na(plays, 0), n = 1)
+
+theta <- posterior_epred(situation_fit, newdata = grid)  # draws x grid rows
+
+summarise_draws94 <- \(x) tibble(rate = mean(x), lower = quantile(x, 0.03), upper = quantile(x, 0.97))
+
+# Rate for a set of decisions (rows of `grid`) under a given mix of situations
+rate_under <- function(rows, mix) {
+  w <- mix[grid$situation[rows]]
+  drop(theta[, rows, drop = FALSE] %*% (w / sum(w)))
+}
+situation_mix <- \(rows) tapply(grid$plays[rows], grid$situation[rows], sum)
+
+overall_mix <- situation_mix(seq_len(nrow(grid)))
+season_adjusted <- map(SEASONS, \(s) summarise_draws94(rate_under(which(grid$season == s), overall_mix))) |>
+  set_names(SEASONS) |>
+  list_rbind(names_to = "season") |>
+  mutate(season = as.integer(season)) |>
+  left_join(summarise(decisions, observed = mean(attempt), .by = season), by = "season")
+
+season_adjusted |> mutate(across(where(is.double), \(x) round(x, 4)))
+```
+
+```{r standardize-plot}
+ggplot(season_adjusted, aes(season)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "steelblue", alpha = 0.25) +
+  geom_line(aes(y = rate), color = "steelblue") +
+  geom_point(aes(y = rate), color = "steelblue") +
+  geom_point(aes(y = observed), shape = 4) +
+  scale_x_continuous(breaks = SEASONS) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "Fourth down attempt %, same mix of situations every season",
+       subtitle = "Adjusted rate with 94% interval; crosses are observed", x = NULL, y = NULL)
+```
+
+### How much of the rise is decisions?
+
+We compare 2016 to 2019 with 2020 onward. The decisions part is the change we would see if the situations had stayed the same, and the situations part is the change if decisions had stayed the same. Each is averaged over the two periods, so the parts add up to the total.
+
+```{r decompose}
+before <- which(grid$season < 2020)
+after <- which(grid$season >= 2020)
+mix_before <- situation_mix(before)
+mix_after <- situation_mix(after)
+
+b_b <- rate_under(before, mix_before)
+b_a <- rate_under(before, mix_after)
+a_b <- rate_under(after, mix_before)
+a_a <- rate_under(after, mix_after)
+
+decisions_part <- ((a_b - b_b) + (a_a - b_a)) / 2
+situations_part <- ((b_a - b_b) + (a_a - a_b)) / 2
+
+list(`total change (points)` = 100 * (a_a - b_b),
+     `from decisions (points)` = 100 * decisions_part,
+     `from situations (points)` = 100 * situations_part,
+     `share from decisions (%)` = 100 * decisions_part / (a_a - b_b)) |>
+  map(summarise_draws94) |>
+  list_rbind(names_to = "quantity") |>
+  rename(mean = rate) |>
+  mutate(across(where(is.double), \(x) round(x, 1)))
+```
+
+### Where decisions changed most
+
+Rates by distance, again holding field position and score to the same mix every season.
+
+```{r by-distance}
+distance_adjusted <- expand_grid(season = SEASONS, distance = levels(situations$distance)) |>
+  mutate(est = map2(season, distance, \(s, d) {
+    summarise_draws94(rate_under(which(grid$season == s & grid$distance == d), overall_mix))
+  })) |>
+  unnest(est) |>
+  mutate(distance = factor(distance, levels(situations$distance)))
+
+ggplot(distance_adjusted, aes(season, rate, color = distance, fill = distance)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.15, color = NA) +
+  geom_line() +
+  scale_x_continuous(breaks = scales::breaks_pretty()) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, NA)) +
+  labs(title = "Fourth down attempt % by yards to go",
+       subtitle = "Same mix of field position and score every season, with 94% intervals",
+       x = NULL, y = NULL, color = "Yards to go", fill = "Yards to go")
+
+distance_adjusted |>
+  filter(season %in% c(2016, 2020, max(SEASONS))) |>
+  select(season, distance, rate) |>
+  pivot_wider(names_from = season, values_from = rate) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
 ```
 
 ```{r session}
