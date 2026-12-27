@@ -74,6 +74,37 @@ plays |>
             conversions = sum(converted), conversion_rate = conversions / attempts, .by = season)
 ```
 
+### Head coaches
+
+We also look up the head coach for every team and week, since the decision to go for it is ultimately theirs. The data keeps listing the fired coach for seven mid-season changes, so we fill in the interim coaches ourselves.
+
+```{r coaches}
+# First week under each interim coach
+interims <- tribble(
+  ~season, ~team, ~from_week, ~interim,
+  2016, "LA",  15, "John Fassel",
+  2019, "CAR", 14, "Perry Fewell",
+  2024, "NYJ",  6, "Jeff Ulbrich",
+  2024, "NO",  10, "Darren Rizzi",
+  2024, "CHI", 14, "Thomas Brown",
+  2025, "TEN",  7, "Mike McCoy",
+  2025, "NYG", 11, "Mike Kafka"
+)
+
+coaches <- fourth_downs |>
+  distinct(season, week, team = posteam, coach = if_else(posteam == home_team, home_coach, away_coach)) |>
+  left_join(interims, by = c("season", "team")) |>
+  mutate(coach = if_else(!is.na(from_week) & week >= from_week, interim, coach)) |>
+  select(season, week, team, coach)
+
+df_coach <- left_join(df, coaches, by = c("season", "week", "team"))
+stopifnot(nrow(df_coach) == nrow(df), !anyNA(df_coach$coach))
+
+df_coach |>
+  summarise(teams = n_distinct(team), .by = coach) |>
+  summarise(coaches = n(), with_one_team = sum(teams == 1))
+```
+
 ## Attempts and conversions
 
 Teams go for it much more often than they did in 2016, and more often late in the season. Conversions rose much less, from about 51% in 2016 to 2019 to about 54% since 2020, and show no clear trend within the season.
@@ -133,15 +164,15 @@ y_i &\sim BetaBinomial(n_i,\ \theta_{g[i]}\phi,\ (1 - \theta_{g[i]})\phi)
 \end{aligned}
 $$
 
-In brms, the group models are a single formula: `y | trials(n) ~ 1 + (1 | season)`. The baseline drops the group term, and the combined model includes all three groups. $\phi$ handles extra variation between team-weeks: the smaller it is, the more the counts vary beyond a plain Binomial.
+In brms, the group models are a single formula: `y | trials(n) ~ 1 + (1 | season)`. The baseline drops the group term, and the combined model includes all three groups. The team by season model adds one more effect for every team in every season, so a team can change its approach from year to year. The coach model adds an effect for each head coach to the combined model, and the coach only model uses coaches in place of teams. $\phi$ handles extra variation between team-weeks: the smaller it is, the more the counts vary beyond a plain Binomial.
 
 ```{r models}
 base_priors <- c(prior(normal(-1.5, 1), class = Intercept),
                  prior(exponential(0.01), class = phi))
 group_priors <- c(base_priors, prior(normal(0, 0.5), class = sd))
 
-fit_attempts <- function(formula, priors) {
-  brm(formula, data = df, family = beta_binomial(), prior = priors,
+fit_attempts <- function(formula, priors, data = df) {
+  brm(formula, data = data, family = beta_binomial(), prior = priors,
       chains = 4, iter = 3500, warmup = 1500, seed = SEED,
       control = list(adapt_delta = 0.95), refresh = 0, silent = 2)
 }
@@ -153,13 +184,19 @@ fits <- list(
   season   = fit_attempts(y | trials(n) ~ 1 + (1 | season), group_priors),
   team     = fit_attempts(y | trials(n) ~ 1 + (1 | team), group_priors),
   week     = fit_attempts(y | trials(n) ~ 1 + (1 | week), group_priors),
-  combined = fit_attempts(y | trials(n) ~ 1 + (1 | season) + (1 | team) + (1 | week), group_priors)
+  combined = fit_attempts(y | trials(n) ~ 1 + (1 | season) + (1 | team) + (1 | week), group_priors),
+  team_season = fit_attempts(y | trials(n) ~ 1 + (1 | season) + (1 | team) + (1 | week) + (1 | season:team),
+                             group_priors),
+  coach = fit_attempts(y | trials(n) ~ 1 + (1 | season) + (1 | team) + (1 | week) + (1 | coach),
+                       group_priors, data = df_coach),
+  coach_only = fit_attempts(y | trials(n) ~ 1 + (1 | season) + (1 | week) + (1 | coach),
+                            group_priors, data = df_coach)
 )
 ```
 
 ### Convergence
 
-We want `max_rhat` near 1, no divergences, and effective sample sizes in the thousands.
+We want `max_rhat` near 1, no divergences, and effective sample sizes well above 400, or 100 per chain.
 
 ```{r convergence}
 diagnostics <- function(fit) {
@@ -231,7 +268,7 @@ plot_estimates(team_est, "team", sort = TRUE)
 `sd` tells us how much seasons, teams and weeks differ from each other, on the log-odds scale. The combined model estimates each spread while accounting for the other two.
 
 ```{r spread}
-map(fits[-1], \(f) {
+map(fits[c("season", "team", "week", "combined")], \(f) {
   posterior_summary(f, variable = c("b_Intercept", "^sd_", "phi"), regex = TRUE,
                     probs = c(0.03, 0.97)) |>
     as_tibble(rownames = "parameter")
@@ -239,6 +276,250 @@ map(fits[-1], \(f) {
   list_rbind(names_to = "model") |>
   mutate(across(where(is.double), \(x) round(x, 3)))
 ```
+
+## Checking the combined model
+
+The combined model estimates season, team and week together. Each chart shows the estimates for one of the three, with the other two held at their average. For example, the estimates by season are for an average team in an average week. Crosses are the observed rates. All of them use the same percentage range, so the spreads can be compared directly.
+
+```{r combined-time, fig.height=4}
+combined_effect <- function(group) {
+  raw_rate(group) |>
+    mutate(n = 1) |>
+    add_epred_draws(fits$combined, re_formula = as.formula(paste0("~ (1 | ", group, ")"))) |>
+    group_by(level = as.character(.data[[group]]), observed) |>
+    mean_hdci(theta = .epred, .width = 0.94) |>
+    mutate(group = group)
+}
+
+combined_est <- map(c("season", "team", "week"), combined_effect) |> list_rbind()
+combined_range <- range(combined_est$.lower, combined_est$.upper, combined_est$observed)
+
+combined_est |>
+  filter(group != "team") |>
+  mutate(level = as.integer(level)) |>
+  ggplot(aes(level, theta)) +
+  geom_pointrange(aes(ymin = .lower, ymax = .upper), color = "steelblue", size = 0.3) +
+  geom_point(aes(y = observed), shape = 4) +
+  facet_wrap(~group, scales = "free_x", labeller = as_labeller(c(season = "By season", week = "By week"))) +
+  scale_x_continuous(breaks = scales::breaks_width(2)) +
+  scale_y_continuous(labels = scales::percent, limits = combined_range) +
+  labs(title = "Fourth down attempt % by season and week, combined model",
+       subtitle = "Posterior means with 94% HDIs, other groups at their average. Crosses: observed", x = NULL, y = NULL)
+```
+
+```{r combined-team, fig.height=7}
+combined_est |>
+  filter(group == "team") |>
+  ggplot(aes(theta, fct_reorder(level, theta))) +
+  geom_pointrange(aes(xmin = .lower, xmax = .upper), color = "steelblue", size = 0.3) +
+  geom_point(aes(x = observed), shape = 4) +
+  scale_x_continuous(labels = scales::percent, limits = combined_range) +
+  labs(title = "Fourth down attempt % by team, combined model",
+       subtitle = "Posterior means with 94% HDIs, average season and week. Crosses: observed", x = NULL, y = NULL)
+```
+
+### Does it reproduce the data?
+
+LOO only ranks the models. To see whether the combined model fits, we simulate the number of attempts for every team and week, and compare the simulations with what happened.
+
+```{r ppc-weeks}
+# Mean and 94% interval
+summarise_draws94 <- \(x) tibble(rate = mean(x), lower = quantile(x, 0.03), upper = quantile(x, 0.97))
+
+simulate_attempts <- function(fit) {
+  set.seed(SEED)
+  posterior_predict(fit, ndraws = 2000)  # simulations x team-weeks
+}
+sims <- map(fits[c("combined", "team_season", "coach")], simulate_attempts)
+
+weekly_stats <- \(y) c(`no attempts` = mean(y == 0), `3 or more attempts` = mean(y >= 3),
+                      `sd of weekly rate` = sd(y / df$n))
+apply(sims$combined, 1, weekly_stats) |>
+  apply(1, summarise_draws94) |>
+  list_rbind(names_to = "statistic") |>
+  mutate(observed = weekly_stats(df$y), .after = statistic) |>
+  rename(simulated = rate) |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+```
+
+A single week only has about 7 fourth downs per team, so it's hard to tell from weekly numbers whether the model is wrong about a particular team. Let's also compare attempt rates over a whole season: for each team, we take all of its fourth downs in a season, calculate how often it went for it, and check whether that falls within the range our model simulates. The combined model gives a team one effect for all seasons, so this is where it would fail if teams changed their approach. About 6% of team-seasons should fall outside a 94% range by chance.
+
+```{r ppc-team-season}
+cells <- df |>
+  mutate(cell = paste(season, team)) |>
+  summarise(n = sum(n), y = sum(y), .by = c(cell, season, team)) |>
+  arrange(cell)
+
+# Simulated attempt rate for each team-season: cells x simulations
+cell_rates <- map(sims, \(s) rowsum(t(s), paste(df$season, df$team))[cells$cell, ] / cells$n)
+
+cell_check <- map(cell_rates, \(r) {
+  cells |> mutate(observed = y / n, predicted = rowMeans(r),
+                  lower = apply(r, 1, quantile, 0.03), upper = apply(r, 1, quantile, 0.97),
+                  outside = observed < lower | observed > upper)
+}) |>
+  list_rbind(names_to = "model")
+
+count_outside <- function(name) {
+  cell_check |>
+    filter(model == name) |>
+    summarise(team_seasons = n(), n_outside = sum(outside), share_outside = mean(outside))
+}
+count_outside("combined")
+
+cell_check |>
+  filter(model == "combined", outside) |>
+  arrange(desc(abs(observed - predicted))) |>
+  select(season, team, observed, predicted, lower, upper) |>
+  mutate(across(where(is.double) & !season, \(x) round(x, 3)))
+```
+
+```{r ppc-team-season-plot, fig.height=5.5}
+cell_check |>
+  filter(model == "combined", team %in% c("DET", "PHI", "CAR", "SEA")) |>
+  mutate(team = factor(team, c("DET", "PHI", "CAR", "SEA"))) |>
+  ggplot(aes(season)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "steelblue", alpha = 0.25) +
+  geom_line(aes(y = predicted), color = "steelblue") +
+  geom_point(aes(y = observed, color = outside)) +
+  facet_wrap(~team) +
+  scale_x_continuous(breaks = seq(2016, 2026, 2)) +
+  scale_y_continuous(labels = scales::percent) +
+  scale_color_manual(values = c("grey20", "firebrick"), guide = "none") +
+  labs(title = "Observed attempt % against the combined model's simulations",
+       subtitle = "Line and band: simulated mean and 94% range. Dots: observed, red if outside the range",
+       x = NULL, y = NULL)
+```
+
+### Do misses persist?
+
+Single misses can be noise, but a team that stays above or below its range for years points to a real change. For every team, we average the miss (observed minus predicted) over each four-season stretch, and take the largest of these averages. Taking the largest across all teams in the simulations too keeps the comparison fair, because we aren't picking out a team after seeing the data.
+
+```{r streaks}
+by_team <- order(cells$team, cells$season)
+start <- which(cells$season[by_team] <= max(cells$season) - 3)  # first season of each stretch
+
+# Average miss over each four-season stretch: stretches x simulations
+stretch_miss <- function(miss) {
+  m <- as.matrix(miss)[by_team, , drop = FALSE]
+  (m[start, , drop = FALSE] + m[start + 1, ] + m[start + 2, ] + m[start + 3, ]) / 4
+}
+
+# Largest four-season miss for any team, observed and in each simulation
+largest_streak <- function(r) {
+  predicted <- rowMeans(r)
+  observed <- stretch_miss(cells$y / cells$n - predicted)[, 1]
+  largest <- which.max(abs(observed))
+  first <- cells[by_team[start[largest]], ]
+  simulated <- apply(abs(stretch_miss(r - predicted)), 2, max)
+  tibble(team = first$team, seasons = paste0(first$season, "-", first$season + 3),
+         average_miss = observed[largest], simulated_mean = mean(simulated),
+         simulated_upper = quantile(simulated, 0.97),
+         share_as_large = mean(simulated >= abs(observed[largest]))) |>
+    mutate(across(where(is.double), \(x) round(x, 3)))
+}
+
+largest_streak(cell_rates$combined)
+```
+
+Detroit went for it far more often in 2021 to 2024 than the combined model expects, and few simulations contain a streak that large for any team.
+
+## Team by season model
+
+This model adds an effect for each team in each season, so a team can move away from its own average. `sd_season:team` tells us by how much.
+
+```{r team-season-spread}
+posterior_summary(fits$team_season, variable = c("^sd_", "phi"), regex = TRUE, probs = c(0.03, 0.97)) |>
+  as_tibble(rownames = "parameter") |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+```
+
+Here is what both models expect for the same four teams.
+
+```{r team-season-plot, fig.height=5.5}
+cell_check |>
+  filter(model != "coach", team %in% c("DET", "PHI", "CAR", "SEA")) |>
+  mutate(team = factor(team, c("DET", "PHI", "CAR", "SEA")),
+         model = recode(model, combined = "Combined", team_season = "Team by season")) |>
+  ggplot(aes(season)) +
+  geom_line(aes(y = predicted, color = model), linewidth = 0.8) +
+  geom_point(aes(y = observed), color = "grey20") +
+  facet_wrap(~team) +
+  scale_x_continuous(breaks = seq(2016, 2026, 2)) +
+  scale_y_continuous(labels = scales::percent) +
+  scale_color_manual(values = c("steelblue", "darkorange")) +
+  labs(title = "Fourth down attempt %, combined vs team by season model",
+       subtitle = "Lines: model estimates. Dots: observed", x = NULL, y = NULL, color = NULL) +
+  theme(legend.position = "top")
+```
+
+```{r team-season-checks}
+count_outside("team_season")
+largest_streak(cell_rates$team_season)
+```
+
+The team by season model gets only slightly closer to Detroit. It gives every team-season its own effect, but doesn't know that a team's approach tends to carry over from one season to the next.
+
+## Coach model
+
+A team's approach may change because its head coach does. This model adds an effect for each head coach to the combined model. Coaches keep their effect when they change teams, and all of a coach's seasons share the same one.
+
+```{r coach-spread}
+posterior_summary(fits$coach, variable = c("^sd_", "phi"), regex = TRUE, probs = c(0.03, 0.97)) |>
+  as_tibble(rownames = "parameter") |>
+  mutate(across(where(is.double), \(x) round(x, 3)))
+
+# How likely is it that coaches differ more than teams?
+as_draws_df(fits$coach) |>
+  as_tibble() |>
+  summarise(prob_coach_larger = mean(sd_coach__Intercept > sd_team__Intercept))
+```
+
+Here are the 10 highest and the 10 lowest coach estimates, with season, team and week held at their average. The observed rates (crosses) also depend on which seasons and teams a coach had, so the gap between the two isn't only shrinkage.
+
+```{r coach-plot, fig.height=5.5}
+df_coach |>
+  summarise(observed = sum(y) / sum(n), .by = coach) |>
+  mutate(n = 1) |>
+  add_epred_draws(fits$coach, re_formula = ~ (1 | coach)) |>
+  group_by(coach, observed) |>
+  mean_hdci(theta = .epred, .width = 0.94) |>
+  ungroup() |>
+  filter(min_rank(theta) <= 10 | min_rank(desc(theta)) <= 10) |>
+  ggplot(aes(theta, fct_reorder(coach, theta))) +
+  geom_vline(xintercept = plogis(fixef(fits$coach)["Intercept", "Estimate"]),
+             linetype = "dashed", color = "grey50") +
+  geom_pointrange(aes(xmin = .lower, xmax = .upper), color = "steelblue", size = 0.3) +
+  geom_point(aes(x = observed), shape = 4) +
+  scale_x_continuous(labels = scales::percent) +
+  labs(title = "Fourth down attempt % by head coach, 10 highest and 10 lowest",
+       subtitle = "Posterior means with 94% HDIs. Dashed line: average coach. Crosses: observed",
+       x = NULL, y = NULL)
+```
+
+```{r coach-team-plot, fig.height=5.5}
+cell_check |>
+  filter(model != "team_season", team %in% c("DET", "PHI", "CAR", "SEA")) |>
+  mutate(team = factor(team, c("DET", "PHI", "CAR", "SEA")),
+         model = recode(model, combined = "Combined", coach = "Coach")) |>
+  ggplot(aes(season)) +
+  geom_line(aes(y = predicted, color = model), linewidth = 0.8) +
+  geom_point(aes(y = observed), color = "grey20") +
+  facet_wrap(~team) +
+  scale_x_continuous(breaks = seq(2016, 2026, 2)) +
+  scale_y_continuous(labels = scales::percent) +
+  scale_color_manual(values = c(Combined = "steelblue", Coach = "darkorange")) +
+  labs(title = "Fourth down attempt %, combined vs coach model",
+       subtitle = "Lines: model estimates. Dots: observed", x = NULL, y = NULL, color = NULL) +
+  theme(legend.position = "top")
+```
+
+```{r coach-checks}
+count_outside("coach")
+largest_streak(cell_rates$coach)
+```
+
+The coach model gets a lot closer to Detroit from 2021 to 2024, and a streak like that is no longer unusual in its simulations. However, we tried this model partly because of Detroit, so we can't count that as independent evidence for it. It also expects too many attempts from Detroit in 2025 and 2026, because it assumes that a coach's approach stays the same.
 
 ## Model comparison
 
@@ -249,6 +530,8 @@ fits <- map(fits, \(f) add_criterion(f, "loo"))
 comparison <- loo_compare(map(fits, \(f) f$criteria$loo))
 print(comparison, simplify = FALSE)
 ```
+
+The two models with coaches are practically tied, so once we know the coach, also knowing the team barely improves the predictions. The coach model is ahead of the combined model, but by less than two standard errors. The team by season model does no better than the combined model, and week alone adds almost nothing to the baseline.
 
 ## Weekly trend
 
@@ -292,9 +575,10 @@ trend_draws |>
   geom_ribbon(aes(ymin = lower, ymax = upper), fill = "steelblue", alpha = 0.25) +
   geom_line(aes(y = rate), color = "steelblue") +
   geom_point(aes(y = theta), data = week_est) +
+  geom_point(aes(y = observed), data = raw_rate("week"), shape = 4) +
   scale_y_continuous(labels = scales::percent) +
   labs(title = "Fourth down attempt % by week, average season",
-       subtitle = "Trend with 94% interval; dots are the combined model's week estimates",
+       subtitle = "Trend with 94% interval; dots: combined model, crosses: observed",
        x = "Week of season", y = NULL)
 ```
 
@@ -366,8 +650,6 @@ grid <- situations |>
   mutate(plays = replace_na(plays, 0), n = 1)
 
 theta <- posterior_epred(situation_fit, newdata = grid)  # draws x grid rows
-
-summarise_draws94 <- \(x) tibble(rate = mean(x), lower = quantile(x, 0.03), upper = quantile(x, 0.97))
 
 # Rate for a set of decisions (rows of `grid`) under a given mix of situations
 rate_under <- function(rows, mix) {
