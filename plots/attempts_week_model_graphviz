@@ -1,35 +1,28 @@
 digraph {
-	subgraph "cluster5,438" {
-		y_obs [label="y_obs
-~
-Data" shape=box style="rounded, filled"]
-		X_obs [label="X_obs
-~
-Data" shape=box style="rounded, filled"]
-		y [label="y
-~
-Poisson" style=filled]
-		label="5,438" labeljust=r labelloc=b style=rounded
-	}
-	kappa_log [label="kappa_log
-~
-Exponential"]
 	kappa [label="kappa
 ~
 Deterministic" shape=box]
+	kappa_log [label="kappa_log
+~
+Exponential" shape=ellipse]
 	phi [label="phi
 ~
-Beta"]
+Beta" shape=ellipse]
 	subgraph cluster17 {
 		theta [label="theta
 ~
-Beta"]
+Beta" shape=ellipse]
 		label=17 labeljust=r labelloc=b style=rounded
 	}
-	y -> y_obs
+	subgraph cluster5438 {
+		y [label="y
+~
+Poisson" shape=ellipse style=filled]
+		label=5438 labeljust=r labelloc=b style=rounded
+	}
 	kappa_log -> kappa
 	kappa -> theta
 	phi -> theta
 	theta -> y
-	X_obs -> y
+	y -> y
 }

@@ -1,28 +1,21 @@
 digraph {
-	subgraph "cluster5,438" {
-		y_obs [label="y_obs
-~
-Data" shape=box style="rounded, filled"]
-		X_obs [label="X_obs
-~
-Data" shape=box style="rounded, filled"]
-		y [label="y
-~
-Binomial" style=filled]
-		label="5,438" labeljust=r labelloc=b style=rounded
-	}
 	theta [label="theta
 ~
-Beta"]
+Beta" shape=ellipse]
 	beta [label="beta
 ~
-HalfNormal"]
+HalfNormal" shape=ellipse]
 	alpha [label="alpha
 ~
-HalfNormal"]
-	y -> y_obs
+HalfNormal" shape=ellipse]
+	subgraph cluster5438 {
+		y [label="y
+~
+Binomial" shape=ellipse style=filled]
+		label=5438 labeljust=r labelloc=b style=rounded
+	}
 	beta -> theta
 	alpha -> theta
 	theta -> y
-	X_obs -> y
+	y -> y
 }
