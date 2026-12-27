@@ -14,7 +14,7 @@ knitr::opts_chunk$set(message = FALSE, warning = TRUE, fig.width = 8, fig.height
 
 How often do NFL teams go for it on fourth down, and has that changed? This notebook models the 2016 to 2026 regular seasons with brms, using play-by-play data from [nflfastR](https://www.nflfastr.com/).
 
-It updates the analysis in the blog post [Bayesian Modeling of NFL Football Fourth Down Attempts with PyMC3](https://calogica.com/pymc3/python/2019/12/08/nfl-4thdown-attempts.html), which covered 2009 to 2019. The [PyMC notebook](01_nfl_fourth_down_attempts_pymc.ipynb) still uses that original data. This notebook also counts field goals, which the original left out, so its rates are lower and can't be compared directly with the post or the PyMC notebook.
+It accompanies the blog post [Bayesian Modeling of NFL Football Fourth Down Attempts with brms](https://calogica.com/pymc3/python/2019/12/08/nfl-4thdown-attempts.html). The [PyMC notebook](01_nfl_fourth_down_attempts_pymc.ipynb) covers 2009 to 2019 and leaves out field goals. This notebook counts them, so its rates are lower and can't be compared directly with the PyMC notebook.
 
 ```{r packages}
 library(tidyverse)
@@ -41,7 +41,7 @@ Definitions, used in every section:
 - An **attempt** is a run or a pass. Punts and field goals both count as deciding not to go for it.
 - A **conversion** is an attempt that gained a first down or scored a touchdown. Conversion % is the share of attempts that were converted.
 
-The original post left field goals out. That makes teams that kick a lot of them look more aggressive than they are, since those decisions not to go for it go missing.
+The PyMC notebook leaves field goals out. That makes teams that kick a lot of them look more aggressive than they are, since those decisions not to go for it go missing.
 
 nflfastR uses current team names for every season, so relocated teams need no cleanup. We aggregate to one row per team and week, where `n` is the number of fourth downs and `y` the number of attempts.
 

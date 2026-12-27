@@ -1587,12 +1587,11 @@ border-radius: 0px;
 <p>How often do NFL teams go for it on fourth down, and has that
 changed? This notebook models the 2016 to 2026 regular seasons with
 brms, using play-by-play data from <a href="https://www.nflfastr.com/">nflfastR</a>.</p>
-<p>It updates the analysis in the blog post <a href="https://calogica.com/pymc3/python/2019/12/08/nfl-4thdown-attempts.html">Bayesian
-Modeling of NFL Football Fourth Down Attempts with PyMC3</a>, which
-covered 2009 to 2019. The <a href="01_nfl_fourth_down_attempts_pymc.ipynb">PyMC notebook</a> still
-uses that original data. This notebook also counts field goals, which
-the original left out, so its rates are lower and can’t be compared
-directly with the post or the PyMC notebook.</p>
+<p>It accompanies the blog post <a href="https://calogica.com/pymc3/python/2019/12/08/nfl-4thdown-attempts.html">Bayesian
+Modeling of NFL Football Fourth Down Attempts with brms</a>. The <a href="01_nfl_fourth_down_attempts_pymc.ipynb">PyMC notebook</a> covers
+2009 to 2019 and leaves out field goals. This notebook counts them, so
+its rates are lower and can’t be compared directly with the PyMC
+notebook.</p>
 <pre class="r"><code>library(tidyverse)
 library(brms)
 library(tidybayes)
@@ -1622,7 +1621,7 @@ goals both count as deciding not to go for it.</li>
 or scored a touchdown. Conversion % is the share of attempts that were
 converted.</li>
 </ul>
-<p>The original post left field goals out. That makes teams that kick a
+<p>The PyMC notebook leaves field goals out. That makes teams that kick a
 lot of them look more aggressive than they are, since those decisions
 not to go for it go missing.</p>
 <p>nflfastR uses current team names for every season, so relocated teams
