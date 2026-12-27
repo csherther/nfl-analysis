@@ -1,20 +1,21 @@
 digraph {
-	"α" [label="α
-~
-Normal"]
 	"σ" [label="σ
 ~
-HalfNormal"]
+HalfNormal" shape=ellipse]
+	"α" [label="α
+~
+Normal" shape=ellipse]
 	"β" [label="β
 ~
-Normal"]
+Normal" shape=ellipse]
 	subgraph cluster17 {
 		y_attempt_ratio [label="y_attempt_ratio
 ~
-Normal" style=filled]
+Normal" shape=ellipse style=filled]
 		label=17 labeljust=r labelloc=b style=rounded
 	}
-	"α" -> y_attempt_ratio
+	y_attempt_ratio -> y_attempt_ratio
 	"σ" -> y_attempt_ratio
+	"α" -> y_attempt_ratio
 	"β" -> y_attempt_ratio
 }
