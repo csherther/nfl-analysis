@@ -116,7 +116,7 @@ raw_rate <- function(group) {
     arrange(.data[[group]])
 }
 
-map(c("season", "week"), \(g) {
+map(c("season", "week"), function(g) {
   plays |>
     summarise(`Attempt %` = mean(attempt), `Conversion % (of attempts)` = sum(converted) / sum(attempt),
               .by = all_of(g)) |>
@@ -255,7 +255,7 @@ plot_estimates <- function(est, group, sort = FALSE) {
 ```{r season}
 season_est <- estimates(fits$season, "season")
 plot_estimates(season_est, "season")
-season_est |> mutate(across(where(is.double) & !season, \(x) round(x, 4)))
+season_est |> mutate(across(where(is.double) & !season, function(x) round(x, 4)))
 ```
 
 ```{r team, fig.height=8}
@@ -268,13 +268,13 @@ plot_estimates(team_est, "team", sort = TRUE)
 `sd` tells us how much seasons, teams and weeks differ from each other, on the log-odds scale. The combined model estimates each spread while accounting for the other two.
 
 ```{r spread}
-map(fits[c("season", "team", "week", "combined")], \(f) {
+map(fits[c("season", "team", "week", "combined")], function(f) {
   posterior_summary(f, variable = c("b_Intercept", "^sd_", "phi"), regex = TRUE,
                     probs = c(0.03, 0.97)) |>
     as_tibble(rownames = "parameter")
 }) |>
   list_rbind(names_to = "model") |>
-  mutate(across(where(is.double), \(x) round(x, 3)))
+  mutate(across(where(is.double), function(x) round(x, 3)))
 ```
 
 ## Checking the combined model
@@ -324,7 +324,9 @@ LOO only ranks the models. To see whether the combined model fits, we simulate t
 
 ```{r ppc-weeks}
 # Mean and 94% interval
-summarise_draws94 <- \(x) tibble(rate = mean(x), lower = quantile(x, 0.03), upper = quantile(x, 0.97))
+summarise_draws94 <- function(x) {
+  tibble(rate = mean(x), lower = quantile(x, 0.03), upper = quantile(x, 0.97))
+}
 
 simulate_attempts <- function(fit) {
   set.seed(SEED)
@@ -332,14 +334,17 @@ simulate_attempts <- function(fit) {
 }
 sims <- map(fits[c("combined", "team_season", "coach")], simulate_attempts)
 
-weekly_stats <- \(y) c(`no attempts` = mean(y == 0), `3 or more attempts` = mean(y >= 3),
-                      `sd of weekly rate` = sd(y / df$n))
+weekly_stats <- function(y) {
+  c(`no attempts` = mean(y == 0),
+    `3 or more attempts` = mean(y >= 3),
+    `sd of weekly rate` = sd(y / df$n))
+}
 apply(sims$combined, 1, weekly_stats) |>
   apply(1, summarise_draws94) |>
   list_rbind(names_to = "statistic") |>
   mutate(observed = weekly_stats(df$y), .after = statistic) |>
   rename(simulated = rate) |>
-  mutate(across(where(is.double), \(x) round(x, 3)))
+  mutate(across(where(is.double), function(x) round(x, 3)))
 ```
 
 A single week only has about 7 fourth downs per team, so it's hard to tell from weekly numbers whether the model is wrong about a particular team. Let's also compare attempt rates over a whole season: for each team, we take all of its fourth downs in a season, calculate how often it went for it, and check whether that falls within the range our model simulates. The combined model gives a team one effect for all seasons, so this is where it would fail if teams changed their approach. About 6% of team-seasons should fall outside a 94% range by chance.
@@ -351,9 +356,11 @@ cells <- df |>
   arrange(cell)
 
 # Simulated attempt rate for each team-season: cells x simulations
-cell_rates <- map(sims, \(s) rowsum(t(s), paste(df$season, df$team))[cells$cell, ] / cells$n)
+cell_rates <- map(sims, function(s) {
+  rowsum(t(s), paste(df$season, df$team))[cells$cell, ] / cells$n
+})
 
-cell_check <- map(cell_rates, \(r) {
+cell_check <- map(cell_rates, function(r) {
   cells |> mutate(observed = y / n, predicted = rowMeans(r),
                   lower = apply(r, 1, quantile, 0.03), upper = apply(r, 1, quantile, 0.97),
                   outside = observed < lower | observed > upper)
@@ -371,7 +378,7 @@ cell_check |>
   filter(model == "combined", outside) |>
   arrange(desc(abs(observed - predicted))) |>
   select(season, team, observed, predicted, lower, upper) |>
-  mutate(across(where(is.double) & !season, \(x) round(x, 3)))
+  mutate(across(where(is.double) & !season, function(x) round(x, 3)))
 ```
 
 ```{r ppc-team-season-plot, fig.height=5.5}
@@ -416,7 +423,7 @@ largest_streak <- function(r) {
          average_miss = observed[largest], simulated_mean = mean(simulated),
          simulated_upper = quantile(simulated, 0.97),
          share_as_large = mean(simulated >= abs(observed[largest]))) |>
-    mutate(across(where(is.double), \(x) round(x, 3)))
+    mutate(across(where(is.double), function(x) round(x, 3)))
 }
 
 largest_streak(cell_rates$combined)
@@ -431,7 +438,7 @@ This model adds an effect for each team in each season, so a team can move away 
 ```{r team-season-spread}
 posterior_summary(fits$team_season, variable = c("^sd_", "phi"), regex = TRUE, probs = c(0.03, 0.97)) |>
   as_tibble(rownames = "parameter") |>
-  mutate(across(where(is.double), \(x) round(x, 3)))
+  mutate(across(where(is.double), function(x) round(x, 3)))
 ```
 
 Here is what both models expect for the same four teams.
@@ -467,7 +474,7 @@ A team's approach may change because its head coach does. This model adds an eff
 ```{r coach-spread}
 posterior_summary(fits$coach, variable = c("^sd_", "phi"), regex = TRUE, probs = c(0.03, 0.97)) |>
   as_tibble(rownames = "parameter") |>
-  mutate(across(where(is.double), \(x) round(x, 3)))
+  mutate(across(where(is.double), function(x) round(x, 3)))
 
 # How likely is it that coaches differ more than teams?
 as_draws_df(fits$coach) |>
@@ -526,8 +533,8 @@ The coach model gets a lot closer to Detroit from 2021 to 2024, and a streak lik
 Models are ranked by expected out-of-sample predictive accuracy (`elpd`, higher is better).
 
 ```{r loo}
-fits <- map(fits, \(f) add_criterion(f, "loo"))
-comparison <- loo_compare(map(fits, \(f) f$criteria$loo))
+fits <- map(fits, function(f) add_criterion(f, "loo"))
+comparison <- loo_compare(map(fits, function(f) f$criteria$loo))
 print(comparison, simplify = FALSE)
 ```
 
@@ -634,7 +641,7 @@ diagnostics(situation_fit)
 
 posterior_summary(situation_fit, variable = c("^sd_", "phi"), regex = TRUE, probs = c(0.03, 0.97)) |>
   as_tibble(rownames = "parameter") |>
-  mutate(across(where(is.double), \(x) round(x, 3)))
+  mutate(across(where(is.double), function(x) round(x, 3)))
 ```
 
 ### Same situations, different seasons
@@ -656,16 +663,18 @@ rate_under <- function(rows, mix) {
   w <- mix[grid$situation[rows]]
   drop(theta[, rows, drop = FALSE] %*% (w / sum(w)))
 }
-situation_mix <- \(rows) tapply(grid$plays[rows], grid$situation[rows], sum)
+situation_mix <- function(rows) tapply(grid$plays[rows], grid$situation[rows], sum)
 
 overall_mix <- situation_mix(seq_len(nrow(grid)))
-season_adjusted <- map(SEASONS, \(s) summarise_draws94(rate_under(which(grid$season == s), overall_mix))) |>
+season_adjusted <- map(SEASONS, function(s) {
+  summarise_draws94(rate_under(which(grid$season == s), overall_mix))
+}) |>
   set_names(SEASONS) |>
   list_rbind(names_to = "season") |>
   mutate(season = as.integer(season)) |>
   left_join(summarise(decisions, observed = mean(attempt), .by = season), by = "season")
 
-season_adjusted |> mutate(across(where(is.double), \(x) round(x, 4)))
+season_adjusted |> mutate(across(where(is.double), function(x) round(x, 4)))
 ```
 
 ```{r standardize-plot}
@@ -705,7 +714,7 @@ list(`total change (points)` = 100 * (a_a - b_b),
   map(summarise_draws94) |>
   list_rbind(names_to = "quantity") |>
   rename(mean = rate) |>
-  mutate(across(where(is.double), \(x) round(x, 1)))
+  mutate(across(where(is.double), function(x) round(x, 1)))
 ```
 
 ### Where decisions changed most
@@ -714,7 +723,7 @@ Rates by distance, again holding field position and score to the same mix every 
 
 ```{r by-distance}
 distance_adjusted <- expand_grid(season = SEASONS, distance = levels(situations$distance)) |>
-  mutate(est = map2(season, distance, \(s, d) {
+  mutate(est = map2(season, distance, function(s, d) {
     summarise_draws94(rate_under(which(grid$season == s & grid$distance == d), overall_mix))
   })) |>
   unnest(est) |>
@@ -733,9 +742,10 @@ distance_adjusted |>
   filter(season %in% c(2016, 2020, max(SEASONS))) |>
   select(season, distance, rate) |>
   pivot_wider(names_from = season, values_from = rate) |>
-  mutate(across(where(is.double), \(x) round(x, 3)))
+  mutate(across(where(is.double), function(x) round(x, 3)))
 ```
 
 ```{r session}
-map_chr(set_names(c("brms", "rstan", "tidyverse", "tidybayes", "loo", "nflfastR")), \(p) as.character(packageVersion(p)))
+map_chr(set_names(c("brms", "rstan", "tidyverse", "tidybayes", "loo", "nflfastR")),
+        function(p) as.character(packageVersion(p)))
 ```
