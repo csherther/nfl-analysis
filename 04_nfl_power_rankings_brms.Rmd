@@ -864,7 +864,9 @@ One caveat is that we use the quarterbacks who played in each game. They're usua
 
 ### Rankings with quarterbacks
 
-For the new rankings, we fit the model to all seasons. A team's rating now is the sum of its long-run part, its season part and the rating of its quarterback, for which we use the Week 17 starters from above.
+For the new rankings, we fit the model to all games from 2016 up to Week 16 of this season. This gives us two kinds of ratings: one for each team apart from its quarterback, which is the sum of the long-run and season parts, and one for each quarterback. For our rankings, we add the two together, using the quarterback who is expected to start the team's next game, in Week 17.
+
+Let's take the Steelers as an example. Their team rating is based on all of their games, including the 10 that Aaron Rodgers started this season. Since Drew Allar is expected to start in Week 17, we add his rating to it instead of Rodgers'. With Rodgers, the Steelers would be rated about 5 points higher.
 
 ```{r qb-final, results="hide"}
 qb_final <- fit_model(qb_new_formula, qb_new_priors, data = qb_data)
@@ -925,6 +927,34 @@ new_rankings |>
 The 49ers move past the Bills into first place, and now have the best chance of being the best team at about 38%, compared with 23% for the Bills. The top seven are still the same teams as before.
 
 Further down, there are larger changes. The Steelers fall the furthest, from 16th to 25th, with Drew Allar as their starter.
+
+Let's also look at the two parts of each rating. For the teams, 0 is the average of all 32 teams, and for the quarterbacks, it's the average of the 32 expected starters. The two don't always add up exactly because of rounding.
+
+```{r qb-rating-parts}
+# The model's estimate for each quarterback who has played in our data
+qb_effects <- ranef(qb_final)$mmhome_qbaway_qb[, "Estimate", "Intercept"]
+new_qb_effect <- fixef(qb_final)["new_qb", "Estimate"]
+
+rating_parts <- starters |>
+  # A quarterback without any games gets 0, the average. New quarterbacks also get the new_qb effect
+  mutate(qb_rating = coalesce(qb_effects[qb], 0) + is_new * new_qb_effect,
+         # 0 is the average of the 32 starters
+         qb_rating = qb_rating - mean(qb_rating)) |>
+  select(team, quarterback = qb_name, is_new, qb_rating) |>
+  inner_join(select(new_rankings, team, name, rank, rating), by = "team") |>
+  # What is left is the team without its quarterback, where 0 is the average of the 32 teams
+  mutate(team_rating = rating - qb_rating) |>
+  arrange(rank)
+
+rating_parts |>
+  transmute(rank, team = name, team_rating, quarterback, new_quarterback = if_else(is_new == 1, "yes", ""),
+            qb_rating, rating) |>
+  mutate(across(where(is.double), function(x) round(x, 1)))
+```
+
+The 49ers, Bills and Chiefs are in the top three mainly because of their quarterbacks, who have the three highest ratings of all expected starters. Apart from the quarterback, the Seahawks and the Jaguars are the best teams.
+
+We shouldn't read too much into this split, though. If a quarterback has started nearly all of his team's games for several years, such as Josh Allen for the Bills, the model can't fully tell how much of the results are due to him, and how much to the rest of the team. The sum of the two is more reliable than its parts.
 
 Let's take a closer look at the teams whose Week 17 starter isn't the quarterback who started most of their games this season. The table shows how much better we'd rate them with their usual starter.
 
