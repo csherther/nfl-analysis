@@ -20,6 +20,8 @@ The rankings come from a Bayesian **multilevel model** of point margins, which w
 - **Each rating has two parts:** a long-run part, which is the same for a team in all seasons, and a season part, which starts from zero every year. A team that is usually good is thus expected to be good again, until this season's games tell us otherwise.
 - **Partial pooling:** both parts are pulled towards zero, the average team, and more strongly so when we have few games to go by.
 
+This is similar to the model that [Glickman and Stern (1998)](https://doi.org/10.1080/01621459.1998.10474084) developed for NFL scores. Theirs also lets a team's strength change from week to week, while ours assumes that it stays the same during a season.
+
 From the games, the model learns the home advantage, the amount of chance in a single game, and how much teams differ from each other. It only uses final scores, home field and the schedule, and doesn't use injuries, win-loss records or the betting spread. We rank the teams by their current rating, which is the sum of the two parts.
 
 Before we get to this model, we also fit simpler versions, to see what we gain from each part.
