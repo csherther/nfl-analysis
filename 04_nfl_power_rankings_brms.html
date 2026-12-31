@@ -4063,10 +4063,17 @@ They’re usually known by kickoff, but not always a few days earlier.</p>
 </div>
 <div id="rankings-with-quarterbacks" class="section level3">
 <h3>Rankings with quarterbacks</h3>
-<p>For the new rankings, we fit the model to all seasons. A team’s
-rating now is the sum of its long-run part, its season part and the
-rating of its quarterback, for which we use the Week 17 starters from
-above.</p>
+<p>For the new rankings, we fit the model to all games from 2016 up to
+Week 16 of this season. This gives us two kinds of ratings: one for each
+team apart from its quarterback, which is the sum of the long-run and
+season parts, and one for each quarterback. For our rankings, we add the
+two together, using the quarterback who is expected to start the team’s
+next game, in Week 17.</p>
+<p>Let’s take the Steelers as an example. Their team rating is based on
+all of their games, including the 10 that Aaron Rodgers started this
+season. Since Drew Allar is expected to start in Week 17, we add his
+rating to it instead of Rodgers’. With Rodgers, the Steelers would be
+rated about 5 points higher.</p>
 <pre class="r"><code>qb_final &lt;- fit_model(qb_new_formula, qb_new_priors, data = qb_data)</code></pre>
 <pre class="r"><code>diagnostics(qb_final)</code></pre>
 <div class="kable-table">
@@ -4609,6 +4616,352 @@ chance of being the best team at about 38%, compared with 23% for the
 Bills. The top seven are still the same teams as before.</p>
 <p>Further down, there are larger changes. The Steelers fall the
 furthest, from 16th to 25th, with Drew Allar as their starter.</p>
+<p>Let’s also look at the two parts of each rating. For the teams, 0 is
+the average of all 32 teams, and for the quarterbacks, it’s the average
+of the 32 expected starters. The two don’t always add up exactly because
+of rounding.</p>
+<pre class="r"><code># The model&#39;s estimate for each quarterback who has played in our data
+qb_effects &lt;- ranef(qb_final)$mmhome_qbaway_qb[, &quot;Estimate&quot;, &quot;Intercept&quot;]
+new_qb_effect &lt;- fixef(qb_final)[&quot;new_qb&quot;, &quot;Estimate&quot;]
+
+rating_parts &lt;- starters |&gt;
+  # A quarterback without any games gets 0, the average. New quarterbacks also get the new_qb effect
+  mutate(qb_rating = coalesce(qb_effects[qb], 0) + is_new * new_qb_effect,
+         # 0 is the average of the 32 starters
+         qb_rating = qb_rating - mean(qb_rating)) |&gt;
+  select(team, quarterback = qb_name, is_new, qb_rating) |&gt;
+  inner_join(select(new_rankings, team, name, rank, rating), by = &quot;team&quot;) |&gt;
+  # What is left is the team without its quarterback, where 0 is the average of the 32 teams
+  mutate(team_rating = rating - qb_rating) |&gt;
+  arrange(rank)
+
+rating_parts |&gt;
+  transmute(rank, team = name, team_rating, quarterback, new_quarterback = if_else(is_new == 1, &quot;yes&quot;, &quot;&quot;),
+            qb_rating, rating) |&gt;
+  mutate(across(where(is.double), function(x) round(x, 1)))</code></pre>
+<div class="kable-table">
+<table style="width:100%;">
+<colgroup>
+<col width="6%" />
+<col width="13%" />
+<col width="15%" />
+<col width="23%" />
+<col width="20%" />
+<col width="12%" />
+<col width="8%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th align="right">rank</th>
+<th align="left">team</th>
+<th align="right">team_rating</th>
+<th align="left">quarterback</th>
+<th align="left">new_quarterback</th>
+<th align="right">qb_rating</th>
+<th align="right">rating</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td align="right">1</td>
+<td align="left">49ers</td>
+<td align="right">2.9</td>
+<td align="left">Brock Purdy</td>
+<td align="left"></td>
+<td align="right">5.9</td>
+<td align="right">8.8</td>
+</tr>
+<tr class="even">
+<td align="right">2</td>
+<td align="left">Bills</td>
+<td align="right">1.6</td>
+<td align="left">Josh Allen</td>
+<td align="left"></td>
+<td align="right">6.3</td>
+<td align="right">7.9</td>
+</tr>
+<tr class="odd">
+<td align="right">3</td>
+<td align="left">Chiefs</td>
+<td align="right">1.4</td>
+<td align="left">Patrick Mahomes</td>
+<td align="left"></td>
+<td align="right">6.1</td>
+<td align="right">7.5</td>
+</tr>
+<tr class="even">
+<td align="right">4</td>
+<td align="left">Seahawks</td>
+<td align="right">4.7</td>
+<td align="left">Sam Darnold</td>
+<td align="left"></td>
+<td align="right">1.6</td>
+<td align="right">6.3</td>
+</tr>
+<tr class="odd">
+<td align="right">5</td>
+<td align="left">Jaguars</td>
+<td align="right">4.5</td>
+<td align="left">Trevor Lawrence</td>
+<td align="left"></td>
+<td align="right">1.0</td>
+<td align="right">5.5</td>
+</tr>
+<tr class="even">
+<td align="right">6</td>
+<td align="left">Bears</td>
+<td align="right">3.4</td>
+<td align="left">Caleb Williams</td>
+<td align="left"></td>
+<td align="right">1.5</td>
+<td align="right">4.9</td>
+</tr>
+<tr class="odd">
+<td align="right">7</td>
+<td align="left">Lions</td>
+<td align="right">0.9</td>
+<td align="left">Jared Goff</td>
+<td align="left"></td>
+<td align="right">3.4</td>
+<td align="right">4.2</td>
+</tr>
+<tr class="even">
+<td align="right">8</td>
+<td align="left">Bengals</td>
+<td align="right">1.3</td>
+<td align="left">Joe Burrow</td>
+<td align="left"></td>
+<td align="right">2.8</td>
+<td align="right">4.0</td>
+</tr>
+<tr class="odd">
+<td align="right">9</td>
+<td align="left">Rams</td>
+<td align="right">3.0</td>
+<td align="left">Matthew Stafford</td>
+<td align="left"></td>
+<td align="right">0.5</td>
+<td align="right">3.5</td>
+</tr>
+<tr class="even">
+<td align="right">10</td>
+<td align="left">Broncos</td>
+<td align="right">0.6</td>
+<td align="left">Bo Nix</td>
+<td align="left"></td>
+<td align="right">2.6</td>
+<td align="right">3.1</td>
+</tr>
+<tr class="odd">
+<td align="right">11</td>
+<td align="left">Packers</td>
+<td align="right">0.6</td>
+<td align="left">Jordan Love</td>
+<td align="left"></td>
+<td align="right">2.2</td>
+<td align="right">2.8</td>
+</tr>
+<tr class="even">
+<td align="right">12</td>
+<td align="left">Vikings</td>
+<td align="right">2.8</td>
+<td align="left">Kirk Cousins</td>
+<td align="left"></td>
+<td align="right">-0.2</td>
+<td align="right">2.7</td>
+</tr>
+<tr class="odd">
+<td align="right">13</td>
+<td align="left">Texans</td>
+<td align="right">-1.2</td>
+<td align="left">C.J. Stroud</td>
+<td align="left"></td>
+<td align="right">2.6</td>
+<td align="right">1.4</td>
+</tr>
+<tr class="even">
+<td align="right">14</td>
+<td align="left">Buccaneers</td>
+<td align="right">0.7</td>
+<td align="left">Baker Mayfield</td>
+<td align="left"></td>
+<td align="right">0.5</td>
+<td align="right">1.3</td>
+</tr>
+<tr class="odd">
+<td align="right">15</td>
+<td align="left">Patriots</td>
+<td align="right">2.1</td>
+<td align="left">Tommy DeVito</td>
+<td align="left"></td>
+<td align="right">-1.0</td>
+<td align="right">1.1</td>
+</tr>
+<tr class="even">
+<td align="right">16</td>
+<td align="left">Cowboys</td>
+<td align="right">-0.4</td>
+<td align="left">Dak Prescott</td>
+<td align="left"></td>
+<td align="right">1.3</td>
+<td align="right">0.9</td>
+</tr>
+<tr class="odd">
+<td align="right">17</td>
+<td align="left">Panthers</td>
+<td align="right">1.2</td>
+<td align="left">Bryce Young</td>
+<td align="left"></td>
+<td align="right">-1.1</td>
+<td align="right">0.1</td>
+</tr>
+<tr class="even">
+<td align="right">18</td>
+<td align="left">Commanders</td>
+<td align="right">-2.5</td>
+<td align="left">Jayden Daniels</td>
+<td align="left"></td>
+<td align="right">2.2</td>
+<td align="right">-0.3</td>
+</tr>
+<tr class="odd">
+<td align="right">19</td>
+<td align="left">Browns</td>
+<td align="right">-2.5</td>
+<td align="left">Shedeur Sanders</td>
+<td align="left"></td>
+<td align="right">1.4</td>
+<td align="right">-1.0</td>
+</tr>
+<tr class="even">
+<td align="right">20</td>
+<td align="left">Ravens</td>
+<td align="right">-0.3</td>
+<td align="left">Jacoby Brissett</td>
+<td align="left"></td>
+<td align="right">-1.9</td>
+<td align="right">-2.3</td>
+</tr>
+<tr class="odd">
+<td align="right">21</td>
+<td align="left">Giants</td>
+<td align="right">-1.7</td>
+<td align="left">Jameis Winston</td>
+<td align="left"></td>
+<td align="right">-0.6</td>
+<td align="right">-2.3</td>
+</tr>
+<tr class="even">
+<td align="right">22</td>
+<td align="left">Colts</td>
+<td align="right">-2.4</td>
+<td align="left">Anthony Richardson</td>
+<td align="left"></td>
+<td align="right">-0.1</td>
+<td align="right">-2.4</td>
+</tr>
+<tr class="odd">
+<td align="right">23</td>
+<td align="left">Jets</td>
+<td align="right">-1.0</td>
+<td align="left">Geno Smith</td>
+<td align="left"></td>
+<td align="right">-1.6</td>
+<td align="right">-2.6</td>
+</tr>
+<tr class="even">
+<td align="right">24</td>
+<td align="left">Chargers</td>
+<td align="right">-3.9</td>
+<td align="left">Justin Herbert</td>
+<td align="left"></td>
+<td align="right">1.0</td>
+<td align="right">-2.8</td>
+</tr>
+<tr class="odd">
+<td align="right">25</td>
+<td align="left">Steelers</td>
+<td align="right">0.4</td>
+<td align="left">Drew Allar</td>
+<td align="left">yes</td>
+<td align="right">-3.8</td>
+<td align="right">-3.4</td>
+</tr>
+<tr class="even">
+<td align="right">26</td>
+<td align="left">Saints</td>
+<td align="right">1.2</td>
+<td align="left">Spencer Rattler</td>
+<td align="left"></td>
+<td align="right">-5.7</td>
+<td align="right">-4.5</td>
+</tr>
+<tr class="odd">
+<td align="right">27</td>
+<td align="left">Falcons</td>
+<td align="right">-2.9</td>
+<td align="left">Daniel Jones</td>
+<td align="left"></td>
+<td align="right">-1.7</td>
+<td align="right">-4.6</td>
+</tr>
+<tr class="even">
+<td align="right">28</td>
+<td align="left">Titans</td>
+<td align="right">-1.6</td>
+<td align="left">Cam Ward</td>
+<td align="left"></td>
+<td align="right">-4.2</td>
+<td align="right">-5.7</td>
+</tr>
+<tr class="odd">
+<td align="right">29</td>
+<td align="left">Raiders</td>
+<td align="right">-2.4</td>
+<td align="left">Fernando Mendoza</td>
+<td align="left">yes</td>
+<td align="right">-3.9</td>
+<td align="right">-6.4</td>
+</tr>
+<tr class="even">
+<td align="right">30</td>
+<td align="left">Eagles</td>
+<td align="right">-1.6</td>
+<td align="left">Tanner McKee</td>
+<td align="left">yes</td>
+<td align="right">-6.1</td>
+<td align="right">-7.7</td>
+</tr>
+<tr class="odd">
+<td align="right">31</td>
+<td align="left">Dolphins</td>
+<td align="right">-4.0</td>
+<td align="left">Kyle McCord</td>
+<td align="left">yes</td>
+<td align="right">-4.8</td>
+<td align="right">-8.7</td>
+</tr>
+<tr class="even">
+<td align="right">32</td>
+<td align="left">Cardinals</td>
+<td align="right">-5.0</td>
+<td align="left">Carson Beck</td>
+<td align="left">yes</td>
+<td align="right">-6.3</td>
+<td align="right">-11.4</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>The 49ers, Bills and Chiefs are in the top three mainly because of
+their quarterbacks, who have the three highest ratings of all expected
+starters. Apart from the quarterback, the Seahawks and the Jaguars are
+the best teams.</p>
+<p>We shouldn’t read too much into this split, though. If a quarterback
+has started nearly all of his team’s games for several years, such as
+Josh Allen for the Bills, the model can’t fully tell how much of the
+results are due to him, and how much to the rest of the team. The sum of
+the two is more reliable than its parts.</p>
 <p>Let’s take a closer look at the teams whose Week 17 starter isn’t the
 quarterback who started most of their games this season. The table shows
 how much better we’d rate them with their usual starter.</p>
