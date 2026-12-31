@@ -24,7 +24,7 @@ This is similar to the model that [Glickman and Stern (1998)](https://doi.org/10
 
 From the games, the model learns the home advantage, the amount of chance in a single game, and how much teams differ from each other. It only uses final scores, home field and the schedule, and doesn't use injuries, win-loss records or the betting spread. We rank the teams by their current rating, which is the sum of the two parts.
 
-Before we get to this model, we also fit simpler versions, to see what we gain from each part.
+Before we get to this model, we also fit simpler versions, to see what we gain from each part. At the end, we add each team's starting quarterback to the model and look at how that changes the rankings and the predictions.
 
 ```{r packages}
 library(tidyverse)
@@ -321,12 +321,16 @@ The filter isn't a new model. For fixed values of the home advantage and the thr
 ```{r filter}
 # s holds the four settings. Returns the prediction for every game, made before
 # that week was played, and the ratings before and after each week.
-run_filter <- function(games, s) {
+# We only use qbs at the end of the notebook, when we also give each quarterback a rating.
+run_filter <- function(games, s, qbs = NULL) {
   n <- length(teams)
-  # Each team has two parts: its long-run rating, then its difference this season
-  parts <- rep(0, 2 * n)                                    # best guess for each part
-  P <- diag(rep(c(s$sd_team^2, s$sd_season^2), each = n))   # how uncertain the guesses are (covariance matrix)
-  add_parts <- cbind(diag(n), diag(n))                      # rating = long-run part + season part
+  k <- length(qbs)
+  # Each team has two parts: its long-run rating, then its difference this season.
+  # They are followed by one rating for each quarterback, if there are any
+  parts <- rep(0, 2 * n + k)                                # best guess for each part
+  P <- diag(c(rep(c(s$sd_team^2, s$sd_season^2), each = n), # how uncertain the guesses are (covariance matrix)
+              rep(s$sd_qb^2, k)))
+  add_parts <- cbind(diag(n), diag(n), matrix(0, n, k))     # rating = long-run part + season part
   this_season <- (n + 1):(2 * n)
   predictions <- updates <- list()
 
@@ -344,8 +348,15 @@ run_filter <- function(games, s) {
     sides[cbind(seq_len(nrow(g)), match(g$home_team, teams))] <- 1
     sides[cbind(seq_len(nrow(g)), match(g$away_team, teams))] <- -1
     H <- sides %*% add_parts
+    expected <- s$home_adv * g$at_home
+    if (k > 0) {
+      # The same for the two starting quarterbacks
+      H[cbind(seq_len(nrow(g)), 2 * n + match(g$home_qb, qbs))] <- 1
+      H[cbind(seq_len(nrow(g)), 2 * n + match(g$away_qb, qbs))] <- -1
+      expected <- expected + s$new_qb * g$new_qb
+    }
 
-    expected <- drop(H %*% parts) + s$home_adv * g$at_home
+    expected <- expected + drop(H %*% parts)
     V <- H %*% P %*% t(H) + diag(s$sigma^2, nrow(g))
     predictions[[w]] <- tibble(game_id = g$game_id, expected, sd = sqrt(diag(V)))
 
@@ -679,11 +690,258 @@ The 49ers have the best chance of any team, at 84% at home against the Eagles. F
 
 These predictions only know the final scores of past games. In the last weeks of a season this is a particular problem, because teams that already have their playoff spot may rest their starters.
 
+## Adding the starting quarterback
+
+So far, our model doesn't know who is playing. If a team has to replace its quarterback, the rating still includes all the games that the previous one started. Since the quarterback is usually seen as the most important player on the field, let's give each of them a rating as well.
+
+The schedule from nflverse also has the starting quarterbacks of every game, including the ones currently listed for Week 17. We go back to 1999 to count how many games each quarterback had started before.
+
+```{r qb-data}
+# One row per team and game, with the starting quarterback. This includes playoff
+# games, since they also count as experience
+all_games <- nflreadr::load_schedules(1999:AS_OF_SEASON) |> as_tibble()
+qb_starts <- bind_rows(
+  home = transmute(all_games, game_id, season, week, team = home_team, qb = home_qb_id, qb_name = home_qb_name),
+  away = transmute(all_games, game_id, season, week, team = away_team, qb = away_qb_id, qb_name = away_qb_name),
+  .id = "side"
+) |>
+  filter(!is.na(qb)) |>
+  arrange(season, week) |>
+  mutate(earlier_starts = row_number() - 1, .by = qb) |>
+  # 1 if the quarterback had started fewer than 10 games before this one
+  mutate(is_new = as.integer(earlier_starts < 10))
+
+add_qbs <- function(d) {
+  home <- filter(qb_starts, side == "home") |> select(game_id, home_qb = qb, home_new = is_new)
+  away <- filter(qb_starts, side == "away") |> select(game_id, away_qb = qb, away_new = is_new)
+  d |>
+    left_join(home, by = "game_id") |>
+    left_join(away, by = "game_id") |>
+    # 1 if only the home team has a new quarterback, -1 if only the away team does, otherwise 0
+    mutate(new_qb = home_new - away_new)
+}
+
+qb_data <- add_qbs(model_data)
+next_week_qb <- add_qbs(next_week) |>
+  mutate(home_season = paste(home_team, season), away_season = paste(away_team, season), plus = 1, minus = -1)
+stopifnot(!anyNA(qb_data$new_qb), !anyNA(next_week_qb$new_qb))
+
+qb_data |>
+  select(home_qb, away_qb) |>
+  pivot_longer(everything(), values_to = "qb") |>
+  count(qb, name = "starts") |>
+  summarise(quarterbacks = n(), three_starts_or_fewer = sum(starts <= 3), most_starts = max(starts))
+```
+
+Many of our quarterbacks only started a handful of games, so partial pooling is important here, too: with only a few games to go by, a quarterback's rating stays close to the average.
+
+However, a quarterback who has just started playing is likely worse than the average starter. We therefore fit two versions, one with only the quarterback ratings, and one that also has an effect for quarterbacks with fewer than 10 earlier starts (`new_qb`). As in our test above, we first estimate both from the 2016 to 2020 seasons.
+
+```{r qb-fits, results="hide"}
+# The combined model from above, plus a rating for each quarterback
+qb_formula <- margin ~ 0 + at_home +
+  (1 | mm(home_team, away_team, weights = cbind(plus, minus), scale = FALSE)) +
+  (1 | mm(home_season, away_season, weights = cbind(plus, minus), scale = FALSE)) +
+  (1 | mm(home_qb, away_qb, weights = cbind(plus, minus), scale = FALSE))
+
+# The same, plus an effect for new quarterbacks
+qb_new_formula <- update(qb_formula, . ~ . + new_qb)
+
+# Teams with a new quarterback could be better or worse, by up to about 10 points
+qb_new_priors <- c(prior(normal(2, 2), class = b, coef = at_home), prior(normal(0, 5), class = b, coef = new_qb),
+                   prior(normal(13, 3), class = sigma), prior(normal(0, 6), class = sd))
+
+qb_training <- filter(qb_data, season <= 2020)
+qb_fits <- list(
+  qb     = fit_model(qb_formula, group_priors, data = qb_training),
+  qb_new = fit_model(qb_new_formula, qb_new_priors, data = qb_training)
+)
+```
+
+```{r qb-parameters}
+map(qb_fits, diagnostics) |>
+  list_rbind(names_to = "model")
+
+parameter_labels <- c(parameter_labels, b_new_qb = "new quarterback",
+                      sd_mmhome_qbaway_qb__Intercept = "sd between quarterbacks")
+show_parameters <- function(fit) {
+  posterior_summary(fit, variable = c("^b_", "^sd_", "^sigma"), regex = TRUE, probs = c(0.03, 0.97)) |>
+    as_tibble(rownames = "parameter") |>
+    mutate(parameter = parameter_labels[parameter], across(where(is.double), function(x) round(x, 2)))
+}
+map(qb_fits, show_parameters) |>
+  list_rbind(names_to = "model")
+```
+
+Quarterbacks differ by about 4 points in both versions, which is more than the long-run differences between teams or the differences between team seasons. A part of what we attributed to the teams before thus seems to go with the quarterback. A new quarterback costs a team about 2.3 points, although the interval is wide.
+
+### Does it predict better?
+
+Let's repeat our test from above, and predict all games since 2021 using only earlier weeks.
+
+```{r qb-test}
+get_qb_settings <- function(fit) {
+  draws <- as_draws_df(fit)
+  c(get_settings(fit),
+    sd_qb = mean(draws$sd_mmhome_qbaway_qb__Intercept),
+    new_qb = if ("b_new_qb" %in% names(draws)) mean(draws$b_new_qb) else 0)
+}
+
+qbs <- sort(unique(c(qb_data$home_qb, qb_data$away_qb)))
+qb_pred <- map(qb_fits, function(f) run_filter(qb_data, get_qb_settings(f), qbs)$predictions)
+
+predictions <- predictions |>
+  left_join(select(qb_pred$qb, game_id, qb_model = expected), by = "game_id") |>
+  left_join(select(qb_pred$qb_new, game_id, qb_new_model = expected), by = "game_id")
+
+# rmse(), mae() and winners() go through these columns
+methods <- c(`Betting spread` = "spread", `Our ratings` = "model",
+             `With quarterbacks` = "qb_model", `With quarterbacks and new_qb` = "qb_new_model")
+
+tibble(prediction = names(methods), rmse = rmse(predictions), mean_abs_error = mae(predictions),
+       winner_correct = winners(predictions)) |>
+  mutate(across(where(is.double), function(x) round(x, 3)))
+```
+
+```{r qb-bootstrap}
+set.seed(SEED)
+qb_boot <- map(1:4000, function(i) {
+  resampled <- unlist(sample(rows_by_week, replace = TRUE))
+  as_tibble(as.list(rmse(predictions[resampled, ])))
+}) |>
+  list_rbind()
+
+# Positive numbers mean that the version with quarterbacks and new_qb had the smaller error
+best <- "With quarterbacks and new_qb"
+tibble(compared_with = setdiff(names(methods), best)) |>
+  mutate(diff = rmse(predictions)[compared_with] - rmse(predictions)[best],
+         lower = map_dbl(compared_with, function(o) quantile(qb_boot[[o]] - qb_boot[[best]], 0.03)),
+         upper = map_dbl(compared_with, function(o) quantile(qb_boot[[o]] - qb_boot[[best]], 0.97))) |>
+  mutate(across(where(is.double), function(x) round(x, 2)))
+```
+
+Knowing the quarterback improves our predictions. The typical error drops from 13.1 to 12.9 points, which closes about a third of the gap between our ratings and the spread, and we pick the winner in about 64% of games instead of 63%. The spread still predicts better than both versions.
+
+The version with `new_qb` is slightly better than the one without it, by about 0.06 points. Since it also makes sense that quarterbacks with little experience are worse on average, we'll use this version for the rankings.
+
+One caveat is that we use the quarterbacks who actually started each game. They're known by kickoff, but not always a few days earlier.
+
+### Rankings with quarterbacks
+
+For the new rankings, we fit the model to all seasons. A team's rating now is the sum of its long-run part, its season part and the rating of its quarterback, for which we use the starters listed for Week 17.
+
+```{r qb-final, results="hide"}
+qb_final <- fit_model(qb_new_formula, qb_new_priors, data = qb_data)
+```
+
+```{r qb-rankings}
+diagnostics(qb_final)
+show_parameters(qb_final)
+
+# Ratings with a given quarterback for each team. starters has the columns team, qb and is_new
+qb_rating_draws <- function(starters) {
+  starters <- starters[match(teams, starters$team), ]
+  one_team_qb <- mutate(one_team, home_qb = starters$qb, away_qb = starters$qb, new_qb = starters$is_new)
+  draws <- posterior_epred(qb_final, newdata = one_team_qb, allow_new_levels = TRUE)
+  colnames(draws) <- teams
+  draws
+}
+
+starters <- qb_starts |>
+  filter(season == AS_OF_SEASON, week == AS_OF_WEEK + 1)
+stopifnot(all(teams %in% starters$team))
+
+starter_draws <- qb_rating_draws(starters)
+new_rating_draws <- starter_draws - rowMeans(starter_draws)   # 0 is the average team
+new_rank_draws <- t(apply(-new_rating_draws, 1, rank))
+
+new_rankings <- map(set_names(teams), function(t) mean_hdci(new_rating_draws[, t], .width = 0.94)) |>
+  list_rbind(names_to = "team") |>
+  transmute(team, rating = y, lower = ymin, upper = ymax,
+            rank_low = apply(new_rank_draws, 2, quantile, 0.03, type = 1),
+            rank_high = apply(new_rank_draws, 2, quantile, 0.97, type = 1),
+            chance_best = colMeans(new_rank_draws == 1)) |>
+  left_join(select(rankings, team, name, record, rank_before = rank, rating_before = rating), by = "team") |>
+  arrange(desc(rating)) |>
+  mutate(rank = row_number(), quarterback = starters$qb_name[match(team, starters$team)])
+```
+
+```{r qb-rankings-plot, fig.height=8}
+new_rankings |>
+  mutate(label = fct_reorder(paste0(name, " (", quarterback, ")"), rating)) |>
+  ggplot(aes(rating, label)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_pointrange(aes(xmin = lower, xmax = upper), color = "steelblue", size = 0.3) +
+  geom_point(aes(x = rating_before), shape = 4) +
+  labs(title = paste0("NFL power rankings with quarterbacks, Week ", AS_OF_WEEK + 1, ", ", AS_OF_SEASON),
+       subtitle = "Dots: rating with 94% HDI. Crosses: rating without quarterbacks",
+       x = "Points better than an average team", y = NULL)
+```
+
+```{r qb-rankings-table}
+new_rankings |>
+  transmute(rank, rank_before, team = name, record, quarterback, rating = round(rating, 1),
+            rating_before = round(rating_before, 1), hdi_94 = sprintf("%.1f to %.1f", lower, upper),
+            rank_range_94 = paste(rank_low, "to", rank_high),
+            chance_best = scales::percent(chance_best, accuracy = 0.1))
+```
+
+The 49ers move past the Bills into first place, and now have the best chance of being the best team at about 34%, compared with 24% for the Bills. The top seven are still the same teams as before.
+
+Further down, there are larger changes. The Steelers fall the furthest, from 16th to 26th, with Will Howard as their starter.
+
+Let's take a closer look at the teams whose listed starter isn't the quarterback who started most of their games this season. The table shows how much better we'd rate them with their usual starter.
+
+```{r qb-changes}
+usual <- qb_starts |>
+  filter(season == AS_OF_SEASON, week <= AS_OF_WEEK) |>
+  count(team, qb, qb_name) |>
+  slice_max(n, n = 1, by = team, with_ties = FALSE) |>
+  # New if he has started fewer than 10 games up to now
+  mutate(is_new = as.integer(map_int(qb, function(q) sum(qb_starts$qb == q)) < 10))
+
+difference <- qb_rating_draws(usual) - starter_draws
+
+map(set_names(teams), function(t) mean_hdci(difference[, t], .width = 0.94)) |>
+  list_rbind(names_to = "team") |>
+  mutate(usual_starter = usual$qb_name[match(team, usual$team)],
+         week_17_starter = starters$qb_name[match(team, starters$team)]) |>
+  filter(usual_starter != week_17_starter) |>
+  arrange(desc(y)) |>
+  transmute(team = team_names[team], usual_starter, week_17_starter, points_better = round(y, 1),
+            hdi_94 = sprintf("%.1f to %.1f", ymin, ymax))
+```
+
+For the Steelers, the model expects a difference of about 6 points between Aaron Rodgers and Will Howard. However, all of these intervals are wide and include zero, so we can't say for sure that any of these teams is better off with its usual starter.
+
+Finally, here are the predictions for Week 17 again, with those from our first model for comparison. They start with the games that change the most.
+
+```{r qb-next-week}
+qb_margin_draws <- posterior_epred(qb_final, newdata = next_week_qb, allow_new_levels = TRUE)
+first_margin <- map_dbl(seq_len(nrow(next_week)), function(i) {
+  mean(both_draws$b_at_home * next_week$at_home[i] +
+         rating_draws[, next_week$home_team[i]] - rating_draws[, next_week$away_team[i]])
+})
+
+next_week_qb |>
+  transmute(home = team_names[home_team], away = team_names[away_team],
+            home_quarterback = starters$qb_name[match(home_team, starters$team)],
+            away_quarterback = starters$qb_name[match(away_team, starters$team)],
+            margin_before = first_margin, expected_margin = colMeans(qb_margin_draws),
+            home_win = colMeans(pnorm(qb_margin_draws / as_draws_df(qb_final)$sigma))) |>
+  arrange(desc(abs(expected_margin - margin_before))) |>
+  mutate(across(c(margin_before, expected_margin), function(x) round(x, 1)),
+         home_win = scales::percent(home_win, accuracy = 1))
+```
+
+The Steelers' game against the Titans changes the most. Our first model had the Steelers winning by almost 5 points, while the new one calls it even. The 49ers are now expected to win by about 16 points against the Eagles, instead of 12.5.
+
 ## Limits
 
 There are a few things to keep in mind when reading these results:
 
-- **The model only sees final scores.** It doesn't know about injuries, trades or weather. If a team loses its starting quarterback, the rating will only follow slowly over the next games.
+- **The model only sees final scores and, in the last version, the starting quarterback.** It doesn't know about injuries to other players, trades or weather.
+- **Each quarterback has one rating for all seasons.** The model doesn't account for young quarterbacks who improve or older ones who decline. It also can't fully separate a quarterback from his team if he has started nearly all of its games.
 - **A team's strength is assumed to stay the same during a season.** Our estimate changes with every game, but a game in Week 1 counts as much as one last week. A team that has clearly improved or declined will be rated too close to its season average.
 - **All earlier seasons count the same.** The long-run rating gives last season no more weight than one ten years ago.
 - **All points count the same.** A touchdown at the end of a decided game moves the rating as much as one in a close game. Using play-by-play data to leave out such plays would be a natural next step.
