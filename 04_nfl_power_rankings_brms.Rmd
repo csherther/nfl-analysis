@@ -696,16 +696,47 @@ So far, our model doesn't know who is playing. If a team has to replace its quar
 
 The schedule from nflverse also has the starting quarterbacks of every game, including the ones currently listed for Week 17. We go back to 1999 to count how many games each quarterback had started before.
 
+However, some of the listed starters since 2022 are wrong. For example, Drew Lock is listed for several Seahawks games this season in which only Sam Darnold threw passes. If a listed starter had no pass attempt and wasn't sacked in a game, we replace him with the quarterback on his team who had the most of these plays.
+
+For Week 17, four of the listed starters are out of date as of December 31, so we set them by hand. The Steelers' and Cardinals' coaches said that Drew Allar and Carson Beck will start, Jameis Winston replaces the injured J.J. McCarthy for the Giants, and Tanner McKee starts for the Eagles again.
+
 ```{r qb-data}
 # One row per team and game, with the starting quarterback. This includes playoff
 # games, since they also count as experience
 all_games <- nflreadr::load_schedules(1999:AS_OF_SEASON) |> as_tibble()
-qb_starts <- bind_rows(
+listed_starters <- bind_rows(
   home = transmute(all_games, game_id, season, week, team = home_team, qb = home_qb_id, qb_name = home_qb_name),
   away = transmute(all_games, game_id, season, week, team = away_team, qb = away_qb_id, qb_name = away_qb_name),
   .id = "side"
 ) |>
   filter(!is.na(qb)) |>
+  mutate(team = coalesce(unname(moved[team]), team))
+
+# Everyone who dropped back to pass in each game, with their pass attempts plus sacks
+played <- nflreadr::load_player_stats(1999:AS_OF_SEASON, summary_level = "week") |>
+  as_tibble() |>
+  transmute(season, week, team = coalesce(unname(moved[team]), team), played_qb = player_id,
+            played_name = player_display_name,
+            plays = coalesce(attempts, 0) + coalesce(sacks_suffered, 0)) |>
+  filter(plays > 0)
+most_plays <- slice_max(played, plays, n = 1, by = c(season, week, team), with_ties = FALSE)
+
+# The starters for Week 17 that have changed since the schedule was updated
+new_starters <- c(PIT = "Drew Allar", ARI = "Carson Beck", NYG = "Jameis Winston", PHI = "Tanner McKee")
+rosters <- nflreadr::load_rosters(AS_OF_SEASON) |> as_tibble()
+new_starter_ids <- set_names(rosters$gsis_id[match(new_starters, rosters$full_name)], names(new_starters))
+stopifnot(!anyNA(new_starter_ids))
+
+qb_starts <- listed_starters |>
+  left_join(select(most_plays, season, week, team, played_qb, played_name), by = c("season", "week", "team")) |>
+  left_join(transmute(played, season, week, team, qb = played_qb, listed_played = TRUE),
+            by = c("season", "week", "team", "qb")) |>
+  mutate(wrong = !is.na(played_qb) & is.na(listed_played),
+         qb = if_else(wrong, played_qb, qb),
+         qb_name = if_else(wrong, played_name, qb_name),
+         by_hand = season == AS_OF_SEASON & week == AS_OF_WEEK + 1 & team %in% names(new_starters),
+         qb = if_else(by_hand, unname(new_starter_ids[team]), qb),
+         qb_name = if_else(by_hand, unname(new_starters[team]), qb_name)) |>
   arrange(season, week) |>
   mutate(earlier_starts = row_number() - 1, .by = qb) |>
   # 1 if the quarterback had started fewer than 10 games before this one
@@ -724,7 +755,12 @@ add_qbs <- function(d) {
 qb_data <- add_qbs(model_data)
 next_week_qb <- add_qbs(next_week) |>
   mutate(home_season = paste(home_team, season), away_season = paste(away_team, season), plus = 1, minus = -1)
-stopifnot(!anyNA(qb_data$new_qb), !anyNA(next_week_qb$new_qb))
+stopifnot(!anyNA(qb_data$new_qb), !anyNA(next_week_qb$new_qb), nrow(qb_starts) == nrow(listed_starters))
+
+# How many of the listed starters we replaced
+qb_starts |>
+  filter(wrong) |>
+  count(season, name = "replaced")
 
 qb_data |>
   select(home_qb, away_qb) |>
@@ -820,15 +856,15 @@ tibble(compared_with = setdiff(names(methods), best)) |>
   mutate(across(where(is.double), function(x) round(x, 2)))
 ```
 
-Knowing the quarterback improves our predictions. The typical error drops from 13.1 to 12.9 points, which closes about a third of the gap between our ratings and the spread, and we pick the winner in about 64% of games instead of 63%. The spread still predicts better than both versions.
+Knowing the quarterback improves our predictions. The typical error drops from 13.1 to 12.9 points, which closes about 40% of the gap between our ratings and the spread, and we pick the winner in about 65% of games instead of 63%. The spread still predicts better than both versions.
 
 The version with `new_qb` is slightly better than the one without it, by about 0.06 points. Since it also makes sense that quarterbacks with little experience are worse on average, we'll use this version for the rankings.
 
-One caveat is that we use the quarterbacks who actually started each game. They're known by kickoff, but not always a few days earlier.
+One caveat is that we use the quarterbacks who played in each game. They're usually known by kickoff, but not always a few days earlier.
 
 ### Rankings with quarterbacks
 
-For the new rankings, we fit the model to all seasons. A team's rating now is the sum of its long-run part, its season part and the rating of its quarterback, for which we use the starters listed for Week 17.
+For the new rankings, we fit the model to all seasons. A team's rating now is the sum of its long-run part, its season part and the rating of its quarterback, for which we use the Week 17 starters from above.
 
 ```{r qb-final, results="hide"}
 qb_final <- fit_model(qb_new_formula, qb_new_priors, data = qb_data)
@@ -886,11 +922,11 @@ new_rankings |>
             chance_best = scales::percent(chance_best, accuracy = 0.1))
 ```
 
-The 49ers move past the Bills into first place, and now have the best chance of being the best team at about 34%, compared with 24% for the Bills. The top seven are still the same teams as before.
+The 49ers move past the Bills into first place, and now have the best chance of being the best team at about 38%, compared with 23% for the Bills. The top seven are still the same teams as before.
 
-Further down, there are larger changes. The Steelers fall the furthest, from 16th to 26th, with Will Howard as their starter.
+Further down, there are larger changes. The Steelers fall the furthest, from 16th to 25th, with Drew Allar as their starter.
 
-Let's take a closer look at the teams whose listed starter isn't the quarterback who started most of their games this season. The table shows how much better we'd rate them with their usual starter.
+Let's take a closer look at the teams whose Week 17 starter isn't the quarterback who started most of their games this season. The table shows how much better we'd rate them with their usual starter.
 
 ```{r qb-changes}
 usual <- qb_starts |>
@@ -912,7 +948,7 @@ map(set_names(teams), function(t) mean_hdci(difference[, t], .width = 0.94)) |>
             hdi_94 = sprintf("%.1f to %.1f", ymin, ymax))
 ```
 
-For the Steelers, the model expects a difference of about 6 points between Aaron Rodgers and Will Howard. However, all of these intervals are wide and include zero, so we can't say for sure that any of these teams is better off with its usual starter.
+For the Steelers, the model expects a difference of about 5 points between Aaron Rodgers and Drew Allar, who hasn't started a game yet. However, all of these intervals are wide and include zero, so we can't say for sure that any of these teams is better off with its usual starter.
 
 Finally, here are the predictions for Week 17 again, with those from our first model for comparison. They start with the games that change the most.
 
@@ -934,7 +970,7 @@ next_week_qb |>
          home_win = scales::percent(home_win, accuracy = 1))
 ```
 
-The Steelers' game against the Titans changes the most. Our first model had the Steelers winning by almost 5 points, while the new one calls it even. The 49ers are now expected to win by about 16 points against the Eagles, instead of 12.5.
+The 49ers' game against the Eagles changes the most. The 49ers are now expected to win by about 18 points, instead of 12.5. Our first model also had the Steelers winning by almost 5 points against the Titans, while the new one calls that game about even.
 
 ## Limits
 
