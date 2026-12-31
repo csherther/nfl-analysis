@@ -1,0 +1,696 @@
+---
+title: "NFL Power Rankings with brms"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = TRUE, fig.width = 8, fig.height = 4)
+```
+
+Power rankings are usually one writer's opinion of how good each NFL team is right now. In this notebook we estimate them from game results instead. We give each team a rating in points, update it after every week of games, and keep track of how uncertain it is. We then ask how much a single loss should change our view of a team, and test how well the ratings predict games compared with the betting spread.
+
+The rankings come from a Bayesian **multilevel model** of point margins, which we fit with brms:
+
+- **Each game:** the expected margin is the difference between the two teams' ratings, plus home advantage. The actual margin varies around it by chance.
+- **Each rating has two parts:** a long-run part, which is the same for a team in all seasons, and a season part, which starts from zero every year. A team that is usually good is thus expected to be good again, until this season's games tell us otherwise.
+- **Partial pooling:** both parts are pulled towards zero, the average team, and more strongly so when we have few games to go by.
+
+This is similar to the model that [Glickman and Stern (1998)](https://doi.org/10.1080/01621459.1998.10474084) developed for NFL scores. Theirs also lets a team's strength change from week to week, while ours assumes that it stays the same during a season.
+
+From the games, the model learns the home advantage, the amount of chance in a single game, and how much teams differ from each other. It only uses final scores, home field and the schedule, and doesn't use injuries, win-loss records or the betting spread. We rank the teams by their current rating, which is the sum of the two parts.
+
+Before we get to this model, we also fit simpler versions, to see what we gain from each part.
+
+```{r packages}
+library(tidyverse)
+library(brms)
+library(tidybayes)
+
+options(mc.cores = 4)
+theme_set(theme_minimal(base_size = 12))
+SEED <- 42
+SEASONS <- 2016:2026
+
+# The rankings use games up to and including this week
+AS_OF_SEASON <- 2026
+AS_OF_WEEK <- 16
+```
+
+## Data
+
+We use all regular season games since 2016, from [nflverse](https://nflverse.nflverse.com/). The schedule is downloaded each time the notebook runs, but we only use games up to Week 16 of 2026, so that the rankings don't change as more games are played.
+
+Definitions, used in every section:
+
+- The **margin** is the home team's score minus the away team's score, so it's positive when the home team wins.
+- The **spread** is the margin that the betting market expected, with the same sign. We only use it as a benchmark for our predictions, and never as an input to the ratings.
+- **Home advantage** only applies when the home team plays in its own stadium. A few games each season are played at a neutral site, such as the international games.
+
+```{r data}
+# Use one name per franchise for the teams that moved
+moved <- c(OAK = "LV", SD = "LAC", STL = "LA")
+
+schedule <- nflreadr::load_schedules(SEASONS) |>
+  as_tibble() |>
+  filter(game_type == "REG",
+         season < AS_OF_SEASON | (season == AS_OF_SEASON & week <= AS_OF_WEEK + 1)) |>
+  mutate(across(c(home_team, away_team), function(x) coalesce(unname(moved[x]), x)),
+         # 1 if the home team really plays at home, 0 at a neutral site
+         at_home = as.integer(location == "Home")) |>
+  select(game_id, season, week, gameday, home_team, away_team, home_score, away_score,
+         margin = result, spread = spread_line, at_home) |>
+  arrange(season, week, game_id)
+
+is_next_week <- schedule$season == AS_OF_SEASON & schedule$week == AS_OF_WEEK + 1
+next_week <- schedule[is_next_week, ]
+
+# One step per week, counted across all seasons
+weeks <- schedule[!is_next_week, ] |>
+  filter(!is.na(margin)) |>
+  distinct(season, week) |>
+  mutate(step = row_number(), new_season = as.integer(week == 1))
+
+games <- schedule[!is_next_week, ] |>
+  filter(!is.na(margin)) |>
+  inner_join(weeks, by = c("season", "week"))
+
+team_info <- nflreadr::load_teams() |>
+  as_tibble() |>
+  select(team = team_abbr, name = team_nick)
+teams <- sort(unique(games$home_team))
+team_names <- set_names(team_info$name[match(teams, team_info$team)], teams)
+stopifnot(length(teams) == 32, !anyNA(team_names), !anyNA(games$spread))
+```
+
+```{r coverage}
+games |>
+  summarise(weeks = max(week), games = n(), last_game = max(gameday), neutral_site = sum(at_home == 0),
+            home_margin = mean(margin[at_home == 1]), sd_margin = sd(margin),
+            spread_rmse = sqrt(mean((margin - spread)^2)), .by = season) |>
+  mutate(across(where(is.double), function(x) round(x, 1)))
+```
+
+In most seasons, the home team won by between 1 and 3 points on average, but the average was close to zero in 2019 and 2020. Most games in 2020 were played with few or no fans, but that can't explain 2019.
+
+We also see how hard it is to predict a single game. The margins have a standard deviation of 12 to 15 points, and the typical error of the spread (`spread_rmse`) is between 11 and 14 points.
+
+## Observed margins
+
+Let's take a look at how the margins are distributed.
+
+```{r margins}
+ggplot(games, aes(margin)) +
+  geom_histogram(binwidth = 1, fill = "steelblue") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  labs(title = "Point margins in regular season games, 2016 to 2026",
+       subtitle = "Positive: home team won", x = "Home score minus away score", y = "Games")
+```
+
+Margins of 3 and 7 points are the most common, since most scores are field goals and touchdowns, and together they make up 23% of all games. Our models use a Normal distribution, which can't reproduce these spikes. This matters if we want the chance of an exact margin. For ratings we only need the average margin and its spread, for which the Normal is a reasonable approximation, and we'll check its intervals and win probabilities against actual results below.
+
+## Models
+
+In all of our models, the expected margin is the difference between the two teams' ratings, plus the home advantage:
+
+$$
+\begin{aligned}
+margin_i &\sim Normal(\mu_i,\ \sigma) \\
+\mu_i &= \alpha \cdot home_i + r_{home[i]} - r_{away[i]} \\
+r &\sim Normal(0, \tau)
+\end{aligned}
+$$
+
+Here $\alpha$ is the home advantage, $\sigma$ is how much single games vary around the expected margin, and $\tau$ is how much teams differ from each other. Since the ratings share a common distribution, partial pooling pulls each of them towards 0, the average team.
+
+We compare four versions: home advantage only, one rating per team for all seasons, a separate rating for each team in each season, and both combined. In the combined version, a team's rating is the sum of its long-run part and its season part. In brms, we can write the difference between two ratings with a multi-membership term, `mm()`, where the home team gets a weight of 1 and the away team a weight of -1.
+
+```{r fits, results="hide"}
+model_data <- games |>
+  mutate(home_season = paste(home_team, season), away_season = paste(away_team, season),
+         plus = 1, minus = -1)
+
+base_priors <- c(prior(normal(2, 2), class = b), prior(normal(13, 3), class = sigma))
+group_priors <- c(base_priors, prior(normal(0, 6), class = sd))
+
+fit_model <- function(formula, priors, data = model_data) {
+  brm(formula, data = data, family = gaussian(), prior = priors,
+      chains = 4, iter = 3500, warmup = 1000, seed = SEED, refresh = 0, silent = 2)
+}
+
+# mm() is the multi-membership term from brms, for rows that belong to more than one
+# group. Each game has two teams, so it adds the home team's rating times 1 and the
+# away team's rating times -1
+team_formula <- margin ~ 0 + at_home +
+  (1 | mm(home_team, away_team, weights = cbind(plus, minus), scale = FALSE))
+
+team_season_formula <- margin ~ 0 + at_home +
+  (1 | mm(home_season, away_season, weights = cbind(plus, minus), scale = FALSE))
+
+both_formula <- margin ~ 0 + at_home +
+  (1 | mm(home_team, away_team, weights = cbind(plus, minus), scale = FALSE)) +
+  (1 | mm(home_season, away_season, weights = cbind(plus, minus), scale = FALSE))
+
+fits <- list(
+  home_only   = fit_model(margin ~ 0 + at_home, base_priors),
+  team        = fit_model(team_formula, group_priors),
+  team_season = fit_model(team_season_formula, group_priors),
+  both        = fit_model(both_formula, group_priors)
+)
+```
+
+### Convergence
+
+We want `max_rhat` near 1, no divergences, and effective sample sizes well above 1,000.
+
+```{r convergence}
+diagnostics <- function(fit) {
+  s <- posterior::summarise_draws(as_draws_df(fit), "rhat", "ess_bulk", "ess_tail")
+  tibble(max_rhat = max(s$rhat, na.rm = TRUE), min_ess_bulk = min(s$ess_bulk, na.rm = TRUE),
+         min_ess_tail = min(s$ess_tail, na.rm = TRUE), divergences = sum(subset(nuts_params(fit), Parameter == "divergent__")$Value))
+}
+
+map(fits, diagnostics) |>
+  list_rbind(names_to = "model")
+```
+
+```{r trace, fig.height=7}
+plot(fits$both, variable = c("b_at_home", "^sd_", "sigma"), regex = TRUE, nvariables = 4, ask = FALSE)
+```
+
+### Differences between teams
+
+```{r spread}
+parameter_labels <- c(b_at_home = "home advantage",
+                      sd_mmhome_teamaway_team__Intercept = "sd between teams",
+                      sd_mmhome_seasonaway_season__Intercept = "sd between team seasons",
+                      sigma = "sd of a single game")
+
+map(fits, function(f) {
+  posterior_summary(f, variable = c("^b_", "^sd_", "^sigma"), regex = TRUE, probs = c(0.03, 0.97)) |>
+    as_tibble(rownames = "parameter")
+}) |>
+  list_rbind(names_to = "model") |>
+  mutate(parameter = parameter_labels[parameter],
+         across(where(is.double), function(x) round(x, 2)))
+```
+
+Home advantage is worth about 1.7 points in all four models. Teams differ much more within a single season (a standard deviation of about 5 points) than they do over the whole period (about 3 points), which makes sense because rosters and coaches change and few teams stay good or bad for eleven years.
+
+In the combined model, both parts matter: long-run ratings differ by about 2.9 points, and the season parts by about 4.2 points.
+
+Even when we know each team's rating for the season, a single game still varies around the expected margin with a standard deviation of about 12 points. This is more than twice as large as the differences between teams, and it's the main reason why one game tells us so little.
+
+### Model comparison
+
+Models are ranked by expected out-of-sample predictive accuracy (`elpd`, higher is better).
+
+```{r loo}
+fits <- map(fits, function(f) add_criterion(f, "loo"))
+print(loo_compare(map(fits, function(f) f$criteria$loo)), simplify = FALSE)
+```
+
+Knowing the teams helps a lot, and knowing them season by season helps more. The combined model comes out on top, by about two standard errors over the model with separate seasons, so we'll use it for the rankings. However, LOO leaves out one game at a time and lets the model use games played later, which we wouldn't have when predicting. We'll therefore run a stricter test below, in which each prediction only uses earlier weeks.
+
+## The rankings
+
+These are the ratings after Week 16 of 2026. In each posterior draw we subtract the average over all 32 teams, so a rating tells us how many points better than an average team we'd expect a team to be at a neutral site. We also rank the teams within each draw, which gives us a range of plausible ranks and the chance that a team is the best in the league.
+
+```{r rankings}
+# To get a team's own rating, we "predict" a game at a neutral site in which
+# only that team counts: its weight is 1 and the opponent's weight is 0
+one_team <- tibble(home_team = teams, home_season = paste(teams, AS_OF_SEASON),
+                   away_team = teams, away_season = home_season,
+                   plus = 1, minus = 0, at_home = 0)
+rating_draws <- posterior_epred(fits$both, newdata = one_team)
+colnames(rating_draws) <- teams
+rating_draws <- rating_draws - rowMeans(rating_draws)   # 0 is now the average team
+
+# The long-run part on its own: only include the term for teams
+long_run_draws <- posterior_epred(fits$both, newdata = one_team, re_formula = ~ 0 +
+                                    (1 | mm(home_team, away_team, weights = cbind(plus, minus), scale = FALSE)))
+long_run <- set_names(colMeans(long_run_draws) - mean(long_run_draws), teams)
+
+rank_draws <- t(apply(-rating_draws, 1, rank))
+
+# One row per team and game, with the margin from that team's side
+team_games <- bind_rows(
+  transmute(games, season, week, team = home_team, margin),
+  transmute(games, season, week, team = away_team, margin = -margin)
+) |>
+  arrange(season, week)
+
+records <- team_games |>
+  filter(season == AS_OF_SEASON) |>
+  summarise(record = paste0(sum(margin > 0), "-", sum(margin < 0), if (any(margin == 0)) paste0("-", sum(margin == 0))),
+            average_margin = mean(margin), .by = team)
+
+rankings <- map(set_names(teams), function(t) mean_hdci(rating_draws[, t], .width = 0.94)) |>
+  list_rbind(names_to = "team") |>
+  transmute(team, rating = y, lower = ymin, upper = ymax,
+            rank_low = apply(rank_draws, 2, quantile, 0.03, type = 1),
+            rank_high = apply(rank_draws, 2, quantile, 0.97, type = 1),
+            chance_best = colMeans(rank_draws == 1)) |>
+  left_join(records, by = "team") |>
+  arrange(desc(rating)) |>
+  mutate(rank = row_number(), name = team_names[team])
+```
+
+```{r rankings-plot, fig.height=8}
+rankings |>
+  mutate(name = fct_reorder(name, rating)) |>
+  ggplot(aes(rating, name)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_pointrange(aes(xmin = lower, xmax = upper), color = "steelblue", size = 0.3) +
+  geom_point(aes(x = average_margin), shape = 4) +
+  labs(title = paste0("NFL power rankings after Week ", AS_OF_WEEK, ", ", AS_OF_SEASON),
+       subtitle = "Dots: rating with 94% HDI. Crosses: average margin this season",
+       x = "Points better than an average team", y = NULL)
+```
+
+```{r rankings-table}
+rankings |>
+  transmute(rank, team = name, record, average_margin = round(average_margin, 1), rating = round(rating, 1),
+            hdi_94 = sprintf("%.1f to %.1f", lower, upper), long_run = round(long_run[rankings$team], 1),
+            rank_range_94 = paste(rank_low, "to", rank_high),
+            chance_best = scales::percent(chance_best, accuracy = 0.1))
+```
+
+The Bills come out first, but the top three teams are within about 0.6 points of each other, and the Bills only have about a 25% chance of being the best team. Together, the Bills, 49ers, Chiefs, Jaguars and Seahawks account for about 85%.
+
+The Jaguars have the highest average margin this season, but they only rank fourth. The column `long_run` shows why: their long-run rating is below average, so the model is more cautious about their good season. The Chiefs have the highest long-run rating in the league, which helps them to third place.
+
+The model also uses margins and not wins. The Texans are 6-9 and rank 17th because they've outscored their opponents, while the Giants are 8-6-1 and rank 24th because they haven't.
+
+We also see that most ratings are closer to zero than the average margins, which is the effect of partial pooling. Where the two differ in other ways, it's because the model also accounts for the opponents a team faced, for home games, and for earlier seasons.
+
+We also notice how wide the intervals are. After 15 games, each rating is still uncertain by about 5 points in either direction. The 94% range for the Bills' rank goes from 1st to 12th, and for a team in the middle, such as the Steelers, it goes from 4th to 26th. We can tell the good teams from the bad ones, but the exact order says very little.
+
+For a more direct comparison, the table below shows the chance that the team in the row is better than the team in the column.
+
+```{r pairwise}
+top <- rankings$team[1:6]
+chance_better <- function(a, b) {
+  if (a == b) NA else mean(rating_draws[, a] > rating_draws[, b])
+}
+outer(top, top, Vectorize(chance_better)) |>
+  `dimnames<-`(list(team_names[top], team_names[top])) |>
+  as_tibble(rownames = "team") |>
+  mutate(across(-team, function(x) if_else(is.na(x), "", scales::percent(x, accuracy = 1))))
+```
+
+Among the top three, each comparison is close to a coin flip. Even the Bills and the Bears, who are five places apart, are not certain: the chance that the Bills are the better team is about 79%.
+
+## How much should one loss change our minds?
+
+Let's consider a good team that loses badly, and look at how much we should lower its rating. In our model, this depends on the difference between the actual margin and the margin we expected before the game, which we'll call the surprise. After each game, a team's rating moves by a share of this surprise.
+
+To get this share we use a [**Kalman filter**](https://en.wikipedia.org/wiki/Kalman_filter). It goes through the season one week at a time and repeats two steps:
+
+1. **Predict:** use the current ratings to predict this week's margins.
+2. **Update:** once the games are played, move each rating by a share of the surprise. The share is larger when we're unsure about the ratings, and smaller when single games are very noisy.
+
+At the start of a new season, the long-run part of each rating stays, while the season part goes back to zero and becomes uncertain again.
+
+The filter isn't a new model. For fixed values of the home advantage and the three standard deviations we estimated above, it gives the exact ratings that our combined model implies at each point in time, without having to refit it every week. We'll use the posterior means of these four settings.
+
+```{r filter}
+# s holds the four settings. Returns the prediction for every game, made before
+# that week was played, and the ratings before and after each week.
+run_filter <- function(games, s) {
+  n <- length(teams)
+  # Each team has two parts: its long-run rating, then its difference this season
+  parts <- rep(0, 2 * n)                                    # best guess for each part
+  P <- diag(rep(c(s$sd_team^2, s$sd_season^2), each = n))   # how uncertain the guesses are (covariance matrix)
+  add_parts <- cbind(diag(n), diag(n))                      # rating = long-run part + season part
+  this_season <- (n + 1):(2 * n)
+  predictions <- updates <- list()
+
+  for (w in seq_len(max(games$step))) {
+    if (w > 1 && weeks$new_season[w] == 1) {
+      # The long-run part stays, and the season part starts again at 0
+      parts[this_season] <- 0
+      P[this_season, ] <- 0
+      P[, this_season] <- 0
+      P[this_season, this_season] <- diag(s$sd_season^2, n)
+    }
+
+    g <- games[games$step == w, ]
+    sides <- matrix(0, nrow(g), n)  # 1 for the home team, -1 for the away team
+    sides[cbind(seq_len(nrow(g)), match(g$home_team, teams))] <- 1
+    sides[cbind(seq_len(nrow(g)), match(g$away_team, teams))] <- -1
+    H <- sides %*% add_parts
+
+    expected <- drop(H %*% parts) + s$home_adv * g$at_home
+    V <- H %*% P %*% t(H) + diag(s$sigma^2, nrow(g))
+    predictions[[w]] <- tibble(game_id = g$game_id, expected, sd = sqrt(diag(V)))
+
+    gain <- P %*% t(H) %*% solve(V)
+    surprise <- set_names(g$margin - expected, g$game_id)
+    before <- drop(add_parts %*% parts)
+    parts <- drop(parts + gain %*% surprise)
+    P <- P - gain %*% H %*% P
+    P <- (P + t(P)) / 2             # keeps the matrix symmetric despite rounding
+
+    # Points each team's rating moves per point of surprise in each game
+    rating_gain <- add_parts %*% gain
+    dimnames(rating_gain) <- list(teams, g$game_id)
+    updates[[w]] <- list(before = set_names(before, teams),
+                         after = set_names(drop(add_parts %*% parts), teams),
+                         P = add_parts %*% P %*% t(add_parts), gain = rating_gain, surprise = surprise)
+  }
+  long_run <- seq_len(n)
+  list(predictions = list_rbind(predictions), updates = updates,
+       # What we'd expect before the first game of the next season
+       before_next = list(rating = parts[long_run], P = P[long_run, long_run] + diag(s$sd_season^2, n)))
+}
+
+# Posterior means of the settings, with shorter names
+get_settings <- function(fit) {
+  draws <- as_draws_df(fit)
+  list(home_adv = mean(draws$b_at_home), sigma = mean(draws$sigma),
+       sd_team = mean(draws$sd_mmhome_teamaway_team__Intercept),
+       sd_season = mean(draws$sd_mmhome_seasonaway_season__Intercept))
+}
+
+all_settings <- get_settings(fits$both)
+filtered <- run_filter(games, all_settings)
+```
+
+To make sure the filter is correct, let's compare its final ratings with those from brms:
+
+```{r filter-check}
+final <- filtered$updates[[max(weeks$step)]]$after
+tibble(team = teams, brms = colMeans(rating_draws), filter = final - mean(final)) |>
+  summarise(correlation = cor(brms, filter), mean_difference = mean(abs(brms - filter)),
+            largest_difference = max(abs(brms - filter))) |>
+  mutate(across(where(is.double), function(x) signif(x, 3)))
+```
+
+The two agree to within about 0.05 points for every team. The small differences are expected, since brms also accounts for the uncertainty in the settings.
+
+Now we can look at the share itself for each week of 2026.
+
+```{r gain}
+this_season <- filter(weeks, season == AS_OF_SEASON)
+
+gains <- map(this_season$step, function(w) {
+  u <- filtered$updates[[w]]
+  g <- games[games$step == w, ]
+  tibble(week = g$week, game_id = g$game_id,
+         home = u$gain[cbind(g$home_team, g$game_id)], away = -u$gain[cbind(g$away_team, g$game_id)])
+}) |>
+  list_rbind() |>
+  pivot_longer(c(home, away), names_to = "side", values_to = "gain")
+
+ggplot(gains, aes(week, gain)) +
+  geom_point(alpha = 0.25, color = "steelblue") +
+  stat_summary(fun = mean, geom = "line", color = "steelblue") +
+  scale_y_continuous(limits = c(0, NA)) +
+  labs(title = "How far a rating moves for each point of surprise",
+       subtitle = paste0("Line: average over the week's games. Dots: teams, ", AS_OF_SEASON),
+       x = "Week", y = "Points")
+
+gains |> summarise(gain = round(mean(gain), 3), .by = week) |> pivot_wider(names_from = week, values_from = gain)
+```
+
+For each point of surprise, a rating moves by about 0.10 points in Week 1, but only by about 0.04 points in Week 16. In other words, the model puts about 10% of the surprise down to the team being better or worse than we thought at the start of the season, and about 4% near the end. The rest is put down to chance or to the opponent. In Week 1, a team has to do about 10 points better or worse than expected before its rating moves by 1 point, and in Week 16 it takes about 23 points.
+
+The share falls because we know more about each team with every game, and the model assumes that a team's true strength stays the same during a season. Teams that have already had their bye week have played one game less, so their ratings move slightly more.
+
+### Example: the 49ers lose in Kansas City
+
+In Week 16, the 49ers lost 20-9 to the Chiefs. Going into the game, the filter had them as the best team in the league.
+
+```{r one-loss}
+example <- games |> filter(season == 2026, week == 16, home_team == "KC", away_team == "SF")
+stopifnot(nrow(example) == 1)
+u <- filtered$updates[[example$step]]
+
+tibble(team = c("SF", "KC")) |>
+  mutate(actual_margin = c(-1, 1) * example$margin,
+         expected_margin = actual_margin - c(-1, 1) * u$surprise[example$game_id],
+         surprise = actual_margin - expected_margin,
+         moved_per_point = abs(u$gain[team, example$game_id]),
+         change_from_this_game = moved_per_point * surprise,
+         rating_before = u$before[team] - mean(u$before),
+         rating_after = u$after[team] - mean(u$after),
+         rank_before = rank(-u$before)[team], rank_after = rank(-u$after)[team]) |>
+  mutate(team = team_names[team], across(-moved_per_point & where(is.double), function(x) round(x, 2)),
+         moved_per_point = round(moved_per_point, 3))
+```
+
+The model expected a close game, with the Chiefs winning at home by less than 1 point. The 49ers lost by 11, so the surprise was about 10 points. This one game lowered their rating by about 0.4 points. They went from 1st to 2nd, and they remain more than 6 points better than an average team.
+
+Thus, the answer to our question is: not much, at least this late in the season. Even if the 49ers had lost by 31 instead of 11, their rating would only have dropped by about 0.9 points more.
+
+### Ratings through the season
+
+The chart below shows what the filter estimated after each week of 2026, using only the games played up to that point (the four settings are still estimated from all seasons). Week 0 is the rating before the first game, which is based on earlier seasons only.
+
+```{r season-path, fig.height=7.5}
+this_step <- this_season$step
+centering <- diag(length(teams)) - 1 / length(teams)   # subtracts the league average
+rating_at <- function(week, rating, P) {
+  tibble(week = week, team = teams, rating = drop(centering %*% rating),
+         sd = sqrt(diag(centering %*% P %*% centering)))
+}
+
+# Before Week 1 we only know each team's long-run rating, so we run the filter up
+# to the end of last season and see what it would expect
+last_season <- run_filter(filter(games, season < AS_OF_SEASON), all_settings)$before_next
+preseason <- rating_at(0, last_season$rating, last_season$P)
+
+path <- map(this_step, function(w) {
+  rating_at(weeks$week[w], filtered$updates[[w]]$after, filtered$updates[[w]]$P)
+}) |>
+  list_rbind() |>
+  bind_rows(preseason) |>
+  mutate(name = factor(team_names[team], levels = rankings$name),
+         lower = rating - qnorm(0.97) * sd, upper = rating + qnorm(0.97) * sd)
+
+ggplot(path, aes(week, rating)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "steelblue", alpha = 0.25) +
+  geom_line(color = "steelblue") +
+  facet_wrap(~name, ncol = 8) +
+  scale_x_continuous(breaks = c(0, 5, 10, 15)) +
+  labs(title = paste("Ratings after each week,", AS_OF_SEASON),
+       subtitle = "Points better than an average team, with 94% interval. Teams in ranking order",
+       x = "Week", y = NULL)
+```
+
+The Eagles fell the furthest, from about 2 points better than average before the season to almost 5 points worse. The Jaguars improved the most, from about 2 points worse than average to more than 5 points better. Most of these changes built up over several weeks. A rating typically moved by about half a point in a single week, and never by more than 4 points.
+
+We also notice that the intervals get narrower as the season goes on. Before the season, a rating was uncertain by about 8 points in either direction, and after Week 16 by about 5 points.
+
+## Can it predict games?
+
+So far we've only described games that were already played. For a fair test, we estimate the settings from the 2016 to 2020 seasons only. We then predict every game from 2021 to 2026, where each prediction uses only the results of earlier weeks. We compare four predictions:
+
+- **Betting spread:** the benchmark. The betting market can also react to injuries, weather and other news, so we don't expect to beat it.
+- **Our ratings:** the combined model, updated after every week.
+- **Average margin so far:** the difference between the two teams' average margins this season, plus home advantage. This is what we'd get without partial pooling, and without accounting for opponents or earlier seasons.
+- **Home advantage only:** the same prediction for every game, except at neutral sites.
+
+```{r test-fit, results="hide"}
+training <- filter(model_data, season <= 2020)
+test_fit <- fit_model(both_formula, group_priors, data = training)
+```
+
+```{r test-diagnostics}
+diagnostics(test_fit)
+posterior_summary(test_fit, variable = c("^b_", "^sd_", "^sigma"), regex = TRUE, probs = c(0.03, 0.97)) |>
+  as_tibble(rownames = "parameter") |>
+  mutate(parameter = parameter_labels[parameter],
+         across(where(is.double), function(x) round(x, 2)))
+```
+
+The settings are close to those we estimated from all seasons.
+
+```{r test-predictions}
+model_pred <- run_filter(games, get_settings(test_fit))$predictions
+
+# Average margin per game so far this season, 0 before a team's first game
+so_far <- team_games |>
+  mutate(average = lag(cummean(margin), default = 0), .by = c(season, team)) |>
+  select(season, week, team, average)
+average_before <- function(team) {
+  so_far$average[match(paste(games$season, games$week, team),
+                       paste(so_far$season, so_far$week, so_far$team))]
+}
+home_adv <- mean(training$margin[training$at_home == 1])
+
+predictions <- games |>
+  mutate(home_only = home_adv * at_home,
+         average_margin = home_only + average_before(home_team) - average_before(away_team)) |>
+  left_join(rename(model_pred, model = expected), by = "game_id") |>
+  filter(season > 2020)
+
+methods <- c(`Betting spread` = "spread", `Our ratings` = "model",
+             `Average margin so far` = "average_margin", `Home advantage only` = "home_only")
+rmse <- function(d) {
+  map_dbl(methods, function(m) sqrt(mean((d$margin - d[[m]])^2)))
+}
+mae <- function(d) {
+  map_dbl(methods, function(m) mean(abs(d$margin - d[[m]])))
+}
+
+# Share of games where the predicted winner won, leaving out ties and predictions of exactly 0
+winners <- function(d) {
+  map_dbl(methods, function(m) {
+    counted <- d$margin != 0 & d[[m]] != 0
+    mean((d[[m]] > 0)[counted] == (d$margin > 0)[counted])
+  })
+}
+
+nrow(predictions)
+tibble(prediction = names(methods), rmse = rmse(predictions), mean_abs_error = mae(predictions),
+       winner_correct = winners(predictions)) |>
+  mutate(across(where(is.double), function(x) round(x, 3)))
+```
+
+`rmse` and `mean_abs_error` are both typical errors in points, so lower is better. `winner_correct` is the share of games in which the predicted winner won, leaving out ties and games without a favorite.
+
+To see how certain the differences in `rmse` are, we resample weeks 4,000 times, keeping all games of a week together. Positive numbers mean that our ratings had the smaller error.
+
+```{r bootstrap}
+set.seed(SEED)
+rows_by_week <- split(seq_len(nrow(predictions)), predictions$step)
+boot <- map(1:4000, function(i) {
+  resampled <- unlist(sample(rows_by_week, replace = TRUE))
+  as_tibble(as.list(rmse(predictions[resampled, ])))
+}) |>
+  list_rbind()
+
+tibble(compared_with = setdiff(names(methods), "Our ratings")) |>
+  mutate(diff = rmse(predictions)[compared_with] - rmse(predictions)["Our ratings"],
+         lower = map_dbl(compared_with, function(o) quantile(boot[[o]] - boot[["Our ratings"]], 0.03)),
+         upper = map_dbl(compared_with, function(o) quantile(boot[[o]] - boot[["Our ratings"]], 0.97))) |>
+  mutate(across(where(is.double), function(x) round(x, 2)))
+```
+
+The spread predicts better than our model. Its typical error is 12.5 points compared with 13.1 for our ratings, and the interval for the difference is clearly on the side of the spread. It also picks the winner in 67% of games, compared with 63% for our model.
+
+Still, the ratings get us most of the way there. Knowing only the home advantage gives an error of 14.1 points, and our model closes about 60% of the gap between that and the spread, using nothing but final scores. There's also a limit to what any prediction can do, since we estimated above that single games vary by about 12 points even around the model's best ratings.
+
+The average margin so far does worst, and is even worse than ignoring the teams altogether. The margins contain useful information, but taken at face value they are much too extreme, particularly early in the season. Our model avoids this by pulling the ratings towards the average, and by using earlier seasons as a starting point.
+
+Let's see whether these results hold in each season, and in different parts of the season.
+
+```{r by-season}
+predictions |>
+  group_by(season) |>
+  group_modify(function(d, k) as_tibble(as.list(rmse(d)))) |>
+  ungroup() |>
+  mutate(across(where(is.double), function(x) round(x, 2)))
+```
+
+```{r by-week}
+predictions |>
+  mutate(weeks = cut(week, c(0, 4, 8, 12, 18), c("1-4", "5-8", "9-12", "13-18"))) |>
+  group_by(weeks) |>
+  group_modify(function(d, k) as_tibble(as.list(rmse(d)))) |>
+  ungroup() |>
+  mutate(across(where(is.double), function(x) round(x, 2)))
+```
+
+The spread had the smallest error in all six seasons and in every part of the season. The average margin is far off in the first four weeks, when it's based on very few games, but by Weeks 13 to 18 it's almost as good as our model. In other words, partial pooling and the information from earlier seasons help most when a team has only played a few games.
+
+### Does the model know anything that the spread doesn't?
+
+A model can be worse than the spread and still contain information that the spread misses. To check this, we predict the actual margin from both at the same time. If the spread already includes everything our ratings know, its coefficient should be close to 1 and the coefficient for our model close to 0.
+
+```{r beyond-spread, results="hide"}
+spread_fit <- brm(margin ~ 1 + spread + model, data = predictions,
+                prior = c(prior(normal(0, 1), class = b), prior(normal(13, 3), class = sigma)),
+                chains = 4, iter = 2000, seed = SEED, refresh = 0, silent = 2)
+```
+
+```{r beyond-spread-table}
+diagnostics(spread_fit)
+posterior_summary(spread_fit, variable = c("b_spread", "b_model"), probs = c(0.03, 0.97)) |> round(2)
+```
+
+This is what we find. The coefficient for our model is close to zero and its interval includes zero, so once we know the spread, we don't see any sign that our ratings add to it.
+
+### Calibration
+
+The model also tells us how uncertain each prediction is. If this is right, about 50% of the margins should fall inside the 50% intervals, and so on.
+
+```{r intervals}
+map(c(0.5, 0.8, 0.94), function(p) {
+  tibble(interval = scales::percent(p),
+         games_inside = mean(abs(predictions$margin - predictions$model) <= qnorm(0.5 + p / 2) * predictions$sd))
+}) |>
+  list_rbind() |>
+  mutate(games_inside = scales::percent(games_inside, accuracy = 0.1))
+```
+
+The 80% and 94% intervals contain close to the expected share of games. The 50% intervals contain slightly too many, likely because close games are more common than a Normal distribution assumes. Next, we check the win probabilities, grouping games by the predicted chance that the home team wins.
+
+```{r calibration, fig.height=4.5}
+calibration <- predictions |>
+  filter(margin != 0) |>
+  mutate(chance = pnorm(model / sd), home_won = margin > 0,
+         bin = cut(chance, c(0, seq(0.3, 0.8, 0.1), 1))) |>
+  summarise(games = n(), chance = mean(chance), won = sum(home_won), .by = bin) |>
+  arrange(bin) |>
+  # 94% interval for the true share, starting from a flat prior
+  mutate(share = won / games, lower = qbeta(0.03, 1 + won, 1 + games - won),
+         upper = qbeta(0.97, 1 + won, 1 + games - won))
+
+ggplot(calibration, aes(chance, share)) +
+  geom_abline(linetype = "dashed", color = "grey50") +
+  geom_pointrange(aes(ymin = lower, ymax = upper), color = "steelblue", size = 0.4) +
+  geom_text(aes(y = 0.02, label = games), size = 3, color = "grey40") +
+  scale_x_continuous(labels = scales::percent, limits = c(0, 1)) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+  labs(title = "How often did the home team win?",
+       subtitle = "Dashed line: perfect calibration. Lines: 94% intervals. Numbers: games in each group",
+       x = "Predicted chance that the home team wins", y = "Share of games won by the home team")
+```
+
+The points follow the dashed line fairly well, so the win probabilities are about right on average. In one of the seven groups the interval just misses the line: when the model gave the home team a chance of about 45%, it won 39% of games.
+
+## Next week's games
+
+These are the predictions for Week 17 of 2026, using the ratings above. They start with the games in which one team is the clearest favorite.
+
+```{r next-week}
+both_draws <- as_draws_df(fits$both)
+
+next_week |>
+  mutate(draws = pmap(list(home_team, away_team, at_home), function(h, a, at) {
+    margin_draws <- both_draws$b_at_home * at + rating_draws[, h] - rating_draws[, a]
+    tibble(expected = mean(margin_draws), chance = mean(pnorm(margin_draws / both_draws$sigma)))
+  })) |>
+  unnest(draws) |>
+  transmute(home = team_names[home_team], away = team_names[away_team], expected_margin = round(expected, 1), home_win = chance) |>
+  arrange(desc(abs(home_win - 0.5))) |>
+  mutate(home_win = scales::percent(home_win, accuracy = 1))
+```
+
+The 49ers have the best chance of any team, at 84% at home against the Eagles. For seven of the 16 games, the model gives neither team more than a 60% chance.
+
+These predictions only know the final scores of past games. In the last weeks of a season this is a particular problem, because teams that already have their playoff spot may rest their starters.
+
+## Limits
+
+There are a few things to keep in mind when reading these results:
+
+- **The model only sees final scores.** It doesn't know about injuries, trades or weather. If a team loses its starting quarterback, the rating will only follow slowly over the next games.
+- **A team's strength is assumed to stay the same during a season.** Our estimate changes with every game, but a game in Week 1 counts as much as one last week. A team that has clearly improved or declined will be rated too close to its season average.
+- **All earlier seasons count the same.** The long-run rating gives last season no more weight than one ten years ago.
+- **All points count the same.** A touchdown at the end of a decided game moves the rating as much as one in a close game. Using play-by-play data to leave out such plays would be a natural next step.
+- **Home advantage is the same for all teams and seasons.** The averages above suggest that it was lower in 2019 and 2020.
+- **Playoff games are left out,** so we lose some information about the best teams.
+
+```{r session}
+map_chr(set_names(c("brms", "tidyverse", "tidybayes", "loo", "nflreadr")),
+        function(p) as.character(packageVersion(p)))
+```
